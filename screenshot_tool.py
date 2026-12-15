@@ -1,0 +1,2414 @@
+"""
+ScreenOCR (Windows) - system tray app
+
+Hold a key where you want the selection to START, move the mouse to where it should END,
+then release the key. No mouse clicking needed.
+
+    F1  ->  screenshot of the rectangle: saved as a PNG in SAVE_DIR AND copied to the clipboard.
+            A preview pops up bottom-right (X or swipe right to dismiss, click to open the editor).
+            The editor (pen, highlighter, shapes, crop, rotate) copies to the clipboard on every change.
+    F2  ->  text in the rectangle is read with Windows' built-in OCR and copied to the clipboard
+    F3  ->  instantly repeats the last F1 screenshot (same position and size), saved + copied
+            to the clipboard the same way. Just tap it, no holding. Paused together with F1.
+            A thin blue border flashes around the area for 0.2 s so you can see where it is.
+
+While the key is held, Esc cancels the selection.
+A paused feature's key behaves normally in other apps (F1 = Help, F2 = Rename, ...).
+
+Tray icon (bottom-right, maybe under the ^ arrow):
+    left-click                 > Pause all / Resume all (resumes exactly the state you had before)
+    right-click                > Pause/Resume Screenshot (F1), Pause/Resume Screenshot OCR (F2),
+                                 Pause all / Resume all, Quit
+
+Setup (one line):
+    pip install pynput mss pillow pyperclip pystray pywin32 winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+
+Run:
+    python screen_ocr_tray.py
+"""
+
+import asyncio
+import ctypes
+import io
+import json
+import math
+import os
+import queue
+import sys
+import subprocess
+import time
+import tkinter as tk
+from datetime import datetime
+from tkinter import colorchooser, messagebox, simpledialog
+
+import mss
+import pyperclip
+import pystray
+import win32clipboard
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageTk
+from pynput import keyboard
+
+from winrt.windows.graphics.imaging import BitmapDecoder
+from winrt.windows.media.ocr import OcrEngine
+from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+
+# Where F1 screenshots are saved
+SAVE_DIR = r"C:\Users\jeelv\Pictures\Screenshots_ScreenOCR"
+
+# Make coordinates match real pixels on scaled (HiDPI) displays
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
+VK_F1 = 0x70
+VK_F2 = 0x71
+VK_F3 = 0x72
+VK_ESCAPE = 0x1B
+HOTKEYS = {VK_F1: "shot", VK_F2: "ocr"}
+KEYDOWN_MSGS = (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
+KEYUP_MSGS = (0x0101, 0x0105)    # WM_KEYUP, WM_SYSKEYUP
+
+events = queue.Queue()
+shot_enabled = True   # individual switch: F1 screenshot
+ocr_enabled = True    # individual switch: F2 text OCR
+all_paused = False    # master switch (tray left-click); individual switches are kept as-is
+held_vk = None        # which hotkey is currently held, if any
+f3_down = False       # F3 is physically down (to ignore key auto-repeat)
+last_shot_region = None  # (left, top, width, height) of the latest F1 screenshot
+tk_root = None          # the hidden Tk root (set in main)
+current_toast = None    # the screenshot preview popup currently on screen
+listener = None
+icon = None
+
+
+def mode_enabled(mode):
+    if all_paused:
+        return False
+    return shot_enabled if mode == "shot" else ocr_enabled
+
+
+# ------------------------------ helpers -------------------------------------
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def cursor_pos():
+    pt = POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def notify(title, message):
+    try:
+        if icon is not None:
+            icon.notify(message, title)
+    except Exception:
+        pass
+
+
+def grab_image(left, top, width, height):
+    with mss.mss() as sct:
+        shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+def copy_image_to_clipboard(img):
+    """Put a PIL image on the Windows clipboard (pastes into Paint, Discord, Word, ...)."""
+    out = io.BytesIO()
+    img.convert("RGB").save(out, "BMP")
+    dib = out.getvalue()[14:]  # strip the 14-byte BMP file header -> DIB format
+
+    for _ in range(10):  # the clipboard can be briefly locked by another app
+        try:
+            win32clipboard.OpenClipboard()
+            break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        raise RuntimeError("Could not open the clipboard")
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
+    finally:
+        win32clipboard.CloseClipboard()
+
+
+# ---------------------------- keyboard hook ---------------------------------
+def keyboard_filter(msg, data):
+    """Runs for every key event. Handles F1/F2 itself and swallows them while their
+    feature is on, so they don't also trigger 'Help' / 'Rename' in the app in front."""
+    global held_vk, f3_down
+    vk = data.vkCode
+
+    if vk in HOTKEYS:
+        if held_vk is not None and held_vk != vk:
+            # the other hotkey is mid-selection: ignore this one completely
+            listener.suppress_event()
+        elif msg in KEYDOWN_MSGS:
+            if held_vk == vk:  # auto-repeat of the held key
+                listener.suppress_event()
+            elif mode_enabled(HOTKEYS[vk]):
+                held_vk = vk
+                events.put(("press", HOTKEYS[vk], cursor_pos()))
+                listener.suppress_event()
+        elif msg in KEYUP_MSGS and held_vk == vk:
+            held_vk = None
+            events.put(("release", cursor_pos()))
+            listener.suppress_event()
+    elif vk == VK_F3:
+        if msg in KEYUP_MSGS:
+            if f3_down:
+                f3_down = False
+                listener.suppress_event()
+        elif msg in KEYDOWN_MSGS:
+            if f3_down or held_vk is not None:  # auto-repeat, or mid-selection
+                listener.suppress_event()
+            elif mode_enabled("shot"):
+                f3_down = True
+                events.put(("repeat",))
+                listener.suppress_event()
+    elif vk == VK_ESCAPE and held_vk is not None and msg in KEYDOWN_MSGS:
+        events.put(("cancel",))
+    return True
+
+
+# ------------------------------ screenshot (F1) -----------------------------
+def save_screenshot(left, top, width, height, preview=False):
+    """Capture, save to SAVE_DIR and copy to the clipboard.
+    preview=True (F1 only) also shows the Snipping Tool-style popup."""
+    try:
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        img = grab_image(left, top, width, height)
+        now = datetime.now()
+        name = now.strftime("Screenshot_%Y-%m-%d_%H-%M-%S") + f"_{now.microsecond // 1000:03d}.png"
+        path = os.path.join(SAVE_DIR, name)
+        img.save(path)
+    except Exception as exc:
+        print(f"Screenshot failed: {exc!r}")
+        notify("ScreenOCR error", str(exc)[:200])
+        return
+
+    print(f"Saved screenshot: {path}")
+    clip_ok = True
+    try:
+        copy_image_to_clipboard(img)
+    except Exception as exc:
+        clip_ok = False
+        print(f"Clipboard copy failed: {exc!r}")
+
+    if preview and tk_root is not None:
+        try:
+            show_preview(tk_root, img, path)
+            if not clip_ok:
+                notify("ScreenOCR", "Screenshot saved, but copying it to the clipboard failed.")
+            return
+        except Exception as exc:
+            print(f"Preview popup failed: {exc!r}")  # fall back to the tray notification
+
+    notify(
+        "Screenshot saved",
+        f"{name}\n(also copied to clipboard)" if clip_ok else f"{name}\n(clipboard copy failed)",
+    )
+
+
+FLASH_MS = 200          # how long the F3 border stays visible
+FLASH_THICKNESS = 3     # border thickness in pixels
+FLASH_COLOR = "#4da6ff"
+
+
+def _click_through(win):
+    """Make a Tk window ignore the mouse and never take focus."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        GWL_EXSTYLE = -20
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
+        style |= 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def flash_region(root, left, top, width, height):
+    """Briefly outline a screen rectangle. The border is drawn just OUTSIDE the area
+    (as four thin bars), so it never ends up inside the screenshot itself."""
+    t = FLASH_THICKNESS
+    bars = [
+        (left - t, top - t, width + 2 * t, t),       # top
+        (left - t, top + height, width + 2 * t, t),  # bottom
+        (left - t, top, t, height),                  # left
+        (left + width, top, t, height),              # right
+    ]
+    wins = []
+    for x, y, w, h in bars:
+        win = tk.Toplevel(root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=FLASH_COLOR)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.update_idletasks()
+        _click_through(win)
+        wins.append(win)
+
+    def cleanup():
+        for win in wins:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    root.after(FLASH_MS, cleanup)
+
+
+def repeat_last_screenshot(root):
+    """F3: re-take the previous F1 screenshot area (same position and size)."""
+    if last_shot_region is None:
+        notify("ScreenOCR", "No previous screenshot area yet. Take one with F1 first.")
+        return
+    flash_region(root, *last_shot_region)
+    save_screenshot(*last_shot_region)
+
+
+# --------------------- screenshot preview popup + editor (F1) ----------------
+def hex_to_rgb(color):
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+def work_area():
+    """Primary monitor area not covered by the taskbar: (left, top, right, bottom)."""
+    rect = _RECT()
+    try:
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+        if rect.right > rect.left:
+            return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:
+        pass
+    user32 = ctypes.windll.user32
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def _no_activate(win):
+    """Show a window without stealing keyboard focus or adding a taskbar button."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        style |= 0x00000080 | 0x08000000          # TOOLWINDOW | NOACTIVATE
+        user32.SetWindowLongW(hwnd, -20, style)
+    except Exception:
+        pass
+
+
+class PreviewToast:
+    """Bottom-right popup like Snipping Tool's: thumbnail, X button, click to edit,
+    drag/swipe to the right to dismiss."""
+
+    TIMEOUT_MS = 8000
+    THUMB = (336, 190)
+
+    def __init__(self, root, img, path):
+        self.root = root
+        self.img = img
+        self.path = path
+        self.closed = False
+        self.after_id = None
+        self._press_x = 0
+        self._moved = False
+
+        thumb = img.copy().convert("RGB")
+        thumb.thumbnail(self.THUMB, Image.LANCZOS)
+        self.photo = ImageTk.PhotoImage(thumb)
+
+        bg = "#202020"
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="#5a5a5a")  # 1px border colour
+        card = tk.Frame(self.win, bg=bg)
+        card.pack(padx=1, pady=1)
+
+        header = tk.Frame(card, bg=bg)
+        header.pack(fill="x", padx=10, pady=(8, 4))
+        title = tk.Label(header, text="Screenshot saved", fg="white", bg=bg, font=("Segoe UI", 10, "bold"))
+        title.pack(side="left")
+        close = tk.Label(header, text="\u2715", fg="#bbbbbb", bg=bg, font=("Segoe UI", 11), cursor="hand2", padx=6)
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: self.dismiss())
+        close.bind("<Enter>", lambda e: close.config(fg="white", bg="#c42b1c"))
+        close.bind("<Leave>", lambda e: close.config(fg="#bbbbbb", bg=bg))
+
+        pic = tk.Label(card, image=self.photo, bg=bg, cursor="hand2")
+        pic.pack(padx=10)
+        hint = tk.Label(
+            card, text="Click to edit  \u2022  swipe right to dismiss",
+            fg="#9a9a9a", bg=bg, font=("Segoe UI", 9),
+        )
+        hint.pack(pady=(4, 8))
+
+        self.win.update_idletasks()
+        _no_activate(self.win)
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        _, _, right, bottom = work_area()
+        self.x = right - w - 16
+        self.y = bottom - h - 16
+        self.win.geometry(f"{w}x{h}+{right}+{self.y}")  # start just off the right edge
+
+        for widget in (self.win, card, header, title, pic, hint):  # everything except the X
+            widget.bind("<ButtonPress-1>", self._press)
+            widget.bind("<B1-Motion>", self._drag)
+            widget.bind("<ButtonRelease-1>", self._release)
+
+        self._slide(right, self.x)
+        self.after_id = root.after(self.TIMEOUT_MS, self.dismiss)
+
+    # --- animation ---
+    def _slide(self, x_from, x_to, on_done=None, steps=8):
+        def step(i):
+            try:
+                if not self.win.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            frac = 1 - (1 - i / steps) ** 2  # ease-out
+            self.win.geometry(f"+{int(x_from + (x_to - x_from) * frac)}+{self.y}")
+            if i < steps:
+                self.root.after(15, step, i + 1)
+            elif on_done:
+                on_done()
+        step(0)
+
+    def _cancel_timer(self):
+        if self.after_id is not None:
+            try:
+                self.root.after_cancel(self.after_id)
+            except Exception:
+                pass
+            self.after_id = None
+
+    # --- mouse: click = open editor, drag right = dismiss ---
+    def _press(self, e):
+        self._press_x = e.x_root
+        self._moved = False
+        self._cancel_timer()
+
+    def _drag(self, e):
+        dx = e.x_root - self._press_x
+        if abs(dx) > 4:
+            self._moved = True
+        if self._moved:
+            self.win.geometry(f"+{self.x + max(dx, 0)}+{self.y}")
+
+    def _release(self, e):
+        dx = e.x_root - self._press_x
+        if not self._moved:
+            self.open_editor()
+        elif dx > 90:
+            self.dismiss()
+        else:  # not swiped far enough: snap back
+            self.win.geometry(f"+{self.x}+{self.y}")
+            self.after_id = self.root.after(self.TIMEOUT_MS, self.dismiss)
+
+    # --- closing ---
+    def dismiss(self):
+        """Slide out to the right, then close."""
+        if self.closed:
+            return
+        self.closed = True
+        self._cancel_timer()
+        try:
+            current = self.win.winfo_x()
+        except tk.TclError:
+            return
+        self._slide(current, work_area()[2] + 20, on_done=self.destroy, steps=6)
+
+    def destroy(self):
+        global current_toast
+        self.closed = True
+        self._cancel_timer()
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if current_toast is self:
+            current_toast = None
+
+    def open_editor(self):
+        img, path, root = self.img, self.path, self.root
+        self.destroy()
+        try:
+            ImageEditor(root, img, path)
+        except Exception as exc:
+            print(f"Could not open the editor: {exc!r}")
+            notify("ScreenOCR error", f"Could not open the editor: {exc}"[:200])
+
+
+def show_preview(root, img, path):
+    global current_toast
+    if current_toast is not None:
+        current_toast.destroy()
+    current_toast = PreviewToast(root, img, path)
+
+
+class ToolTip:
+    """Small hover tooltip for toolbar controls."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        self.tip_label = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _event=None):
+        if self.tip is not None or not self.text:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 7
+            self.tip = tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.configure(bg="#39465a")
+            label = tk.Label(
+                tip, text=self.text, justify="left",
+                bg="#202b3b", fg="#f3f6fb",
+                font=("Segoe UI", 9), padx=8, pady=5,
+                bd=1, relief="solid",
+            )
+            label.pack()
+            self.tip_label = label
+            tip.update_idletasks()
+            tip.geometry(f"+{x - tip.winfo_reqwidth() // 2}+{y}")
+        except tk.TclError:
+            self.tip = None
+
+    def _hide(self, _event=None):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+            self.tip_label = None
+
+    def set_text(self, text):
+        self.text = text
+        if self.tip_label is not None:
+            try:
+                self.tip_label.configure(text=text)
+                self.tip.update_idletasks()
+            except tk.TclError:
+                pass
+
+
+class ImageEditor:
+    """Small annotation editor. Every change is copied to the clipboard automatically."""
+
+    TOOLS = [
+        ("pen", "Pen", "✎", "P"),
+        ("highlighter", "Highlighter", "▰", "H"),
+        ("line", "Line", "／", "L"),
+        ("arrow", "Arrow", "➜", "A"),
+        ("rect", "Rectangle", "▱", "R"),
+        ("ellipse", "Ellipse", "◯", "O"),
+        ("text", "Text", "T", "T"),
+        ("eraser", "Eraser", "▱", "E"),
+        ("crop", "Crop", "⌗", "X"),
+    ]
+    COLORS = ["#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#000000", "#ffffff"]
+    DEFAULT_COLOR = "#e53935"
+    HIGHLIGHT_COLOR = "#fdd835"
+    HIGHLIGHT_FACTOR = 4    # the highlighter is this many times thicker than the pen
+    HIGHLIGHT_ALPHA = 110   # 0-255 transparency of the highlighter
+    MAX_UNDO = 30
+
+    def __init__(self, root, img, path):
+        self.root = root
+        self.path = path
+        self.base = img.convert("RGBA")  # the image being edited (full resolution)
+        self.original = self.base.copy()  # untouched screenshot used as the annotation base
+        self.annotations = []  # independently removable annotation layers (image-space)
+        self.annotation_undo_stack = []
+        self.annotation_redo_stack = []
+        self.undo_stack = []
+        self.redo_stack = []
+        self.original_undo_stack = []
+        self.original_redo_stack = []
+        self.color = self.DEFAULT_COLOR
+        self.color_touched = False       # True once the user picks a colour themselves
+        self.scale = 1.0
+        self.zoom_factor = 1.0
+        self.borderless_mode = False
+        self.corner_grips = []
+        self.corner_drag = None
+        self.ox = 0
+        self.oy = 0
+        self.has_rendered_image = False  # center only on the initial render
+        self.photo = None
+        self.canvas_bg_photo = None
+        self.drag_start = None
+        self.points = []
+        self.shift_line = False
+        self.cursor_preview_pos = None
+        self.crop_box = None
+        self.copy_job = None
+        self.resize_job = None
+        self.zoom_render_job = None
+        self.glass_background_cache = {}
+        self.pan_last = None
+        self.text_color = "#ffffff"
+        self.text_background_color = "#202733"
+        self.text_font_size = 18
+        self.text_background_enabled = False
+        self.text_edit = None
+
+        self.win = tk.Toplevel(root)
+        self.win.title("ScreenOCR Editor")
+        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        W, H = self.base.size
+        win_w = min(max(W + 40, 1040), int(sw * 0.94))
+        win_h = min(max(H + 120, 560), int(sh * 0.92))
+        self.win.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{max(0, (sh - win_h) // 3)}")
+        self.win.minsize(820, 420)
+
+        self.tool = tk.StringVar(master=self.win, value="pen")
+        self.thickness = tk.IntVar(master=self.win, value=4)
+        self.status_var = tk.StringVar(master=self.win, value="")
+        self._text_bg_var = tk.BooleanVar(master=self.win, value=self.text_background_enabled)
+        self.settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screen_ocr_settings.json")
+        self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=self._load_overlay_setting())
+        self._build_ui()
+        # Keep the editor backdrop as a fixed, textured frosted-glass image.
+        # Native acrylic transparency is intentionally disabled: it made the
+        # canvas background depend on the desktop behind the window.
+        self.acrylic_enabled = False
+        self.tool.trace_add("write", lambda *_: self._tool_changed())
+        self.win.lift()
+        self.win.focus_force()
+
+    def _enable_canvas_acrylic(self):
+        """Use the Windows acrylic blur material behind the canvas area."""
+        if sys.platform != "win32":
+            return False
+
+        # A unique color key makes only the empty canvas background transparent.
+        # Image pixels are rendered as canvas items and remain fully opaque.
+        key = "#13F7D2"
+        try:
+            self._acrylic_key_color = key
+            self.canvas.configure(bg=key)
+            self.win.configure(bg=key)
+            self.win.wm_attributes("-transparentcolor", key)
+            self.win.update_idletasks()
+
+            class ACCENT_POLICY(ctypes.Structure):
+                _fields_ = [
+                    ("AccentState", ctypes.c_int),
+                    ("AccentFlags", ctypes.c_int),
+                    ("GradientColor", ctypes.c_uint),
+                    ("AnimationId", ctypes.c_int),
+                ]
+
+            class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+                _fields_ = [
+                    ("Attribute", ctypes.c_int),
+                    ("Data", ctypes.POINTER(ACCENT_POLICY)),
+                    ("SizeOfData", ctypes.c_size_t),
+                ]
+
+            # ACCENT_ENABLE_ACRYLICBLURBEHIND = 4. Color is AABBGGRR.
+            policy = ACCENT_POLICY(4, 2, 0xCC33271D, 0)
+            data = WINDOWCOMPOSITIONATTRIBDATA(
+                19, ctypes.pointer(policy), ctypes.sizeof(policy)
+            )
+            hwnd = self.win.winfo_id()
+            user32 = ctypes.windll.user32
+            set_attr = user32.SetWindowCompositionAttribute
+            set_attr.argtypes = [ctypes.c_void_p, ctypes.POINTER(WINDOWCOMPOSITIONATTRIBDATA)]
+            set_attr.restype = ctypes.c_int
+            if not set_attr(hwnd, ctypes.byref(data)):
+                raise OSError("Windows acrylic composition could not be enabled")
+            return True
+        except Exception:
+            # Restore the ordinary canvas background if acrylic is unavailable.
+            try:
+                self.win.wm_attributes("-transparentcolor", "")
+            except Exception:
+                pass
+            self._acrylic_key_color = "#202733"
+            self.canvas.configure(bg=self._acrylic_key_color)
+            return False
+
+    # ------------------------------ UI ------------------------------
+    def _build_ui(self):
+        win = self.win
+        bar = tk.Frame(win, bg="#151b26", padx=8, pady=7)
+        self.toolbar = bar
+        bar.pack(side="top", fill="x")
+
+        button_style = {
+            "font": ("Segoe UI Symbol", 11),
+            "width": 3, "height": 1, "bd": 0,
+            "relief": "flat", "cursor": "hand2",
+            "bg": "#263244", "fg": "#e5edf7",
+            "activebackground": "#3b4b63",
+            "activeforeground": "#ffffff",
+            "highlightthickness": 0, "takefocus": True,
+        }
+
+        def separator(parent):
+            tk.Frame(parent, bg="#39465a", width=1, height=28).pack(
+                side="left", padx=7, pady=2
+            )
+
+        # Drawing tools: all visible, one click each.
+        tools_frame = tk.Frame(bar, bg="#151b26")
+        tools_frame.pack(side="left")
+        self.tool_buttons = {}
+        win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
+        win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
+        for key, label, glyph, shortcut in self.TOOLS:
+            if key == "text":
+                text_group = tk.Frame(tools_frame, bg="#151b26")
+                text_group.pack(side="left", padx=2)
+                btn = tk.Button(
+                    text_group, text=glyph, command=lambda: self.tool.set("text"),
+                    **button_style
+                )
+                btn.pack(side="left")
+                self.tool_buttons[key] = btn
+                settings_btn = tk.Menubutton(text_group, text="▾", **button_style)
+                settings_menu = tk.Menu(settings_btn, tearoff=False)
+                size_menu = tk.Menu(settings_menu, tearoff=False)
+                settings_menu.add_command(label="Font size…", command=self._prompt_text_size)
+                settings_menu.add_command(label="Text color…", command=self._choose_text_color)
+                settings_menu.add_checkbutton(
+                    label="Background behind text", onvalue=True, offvalue=False,
+                    variable=self._text_bg_var
+                )
+                settings_menu.add_command(label="Background color…", command=self._choose_text_background)
+                settings_btn.configure(menu=settings_menu)
+                settings_btn.pack(side="left", padx=(1, 0))
+                ToolTip(btn, "Text  ·  T  ·  click image, then type")
+                ToolTip(settings_btn, "Text settings")
+            else:
+                btn = tk.Button(
+                    tools_frame, text=glyph, command=lambda k=key: self.tool.set(k),
+                    **button_style
+                )
+                btn.pack(side="left", padx=2)
+                self.tool_buttons[key] = btn
+                ToolTip(btn, f"{label}  ·  {shortcut}")
+        self.apply_crop_btn = tk.Button(
+            tools_frame, text="✓", command=self.apply_crop,
+            state="disabled", **button_style
+        )
+        self.apply_crop_btn.pack(side="left", padx=(5, 2))
+        ToolTip(self.apply_crop_btn, "Apply crop  ·  Enter")
+        separator(bar)
+
+        # Color swatches remain individually visible.
+        colors_frame = tk.Frame(bar, bg="#151b26")
+        colors_frame.pack(side="left")
+        self.color_buttons = {}
+        for c in self.COLORS:
+            btn = tk.Button(
+                colors_frame, text="", bg=c, activebackground=c,
+                width=2, height=1, bd=2, relief="flat",
+                highlightthickness=1, highlightbackground="#64748b",
+                cursor="hand2", command=lambda color=c: self.set_color(color)
+            )
+            btn.pack(side="left", padx=2, pady=3)
+            self.color_buttons[c] = btn
+            ToolTip(btn, f"Color {c}")
+        more_btn = tk.Button(colors_frame, text="＋", command=self.choose_color, **button_style)
+        more_btn.pack(side="left", padx=(4, 2))
+        ToolTip(more_btn, "Choose custom color")
+        separator(bar)
+
+        # Larger custom slider with a circular thumb and live size tooltip.
+        stroke_frame = tk.Frame(bar, bg="#151b26")
+        stroke_frame.pack(side="left")
+        tk.Label(
+            stroke_frame, text="Stroke", bg="#151b26", fg="#aebbd0",
+            font=("Segoe UI", 9)
+        ).pack(side="left", padx=(0, 5))
+        self.thickness_scale = tk.Canvas(
+            stroke_frame, width=190, height=34, bg="#151b26",
+            highlightthickness=0, cursor="hand2"
+        )
+        self.thickness_scale.pack(side="left")
+        self.thickness_scale.bind("<Button-1>", self._stroke_slider_click)
+        self.thickness_scale.bind("<B1-Motion>", self._stroke_slider_click)
+        self.thickness_scale.bind("<Motion>", self._stroke_slider_hover)
+        self.stroke_tip = ToolTip(self.thickness_scale, f"Stroke size: {self.thickness.get()} px")
+        self.stroke_preview = tk.Canvas(
+            stroke_frame, width=28, height=26, bg="#151b26",
+            highlightthickness=0
+        )
+        self.stroke_preview.pack(side="left", padx=(2, 5))
+        separator(bar)
+
+        # Eraser is a normal one-click tool and shares the Stroke size slider.
+
+        # Window mode stays visible; editing/history actions live in the overflow menu.
+        actions = tk.Frame(bar, bg="#151b26")
+        actions.pack(side="left")
+
+        self.float_btn = tk.Button(
+            actions, text="⬈", command=self.toggle_borderless,
+            **button_style
+        )
+        self.float_btn.pack(side="left", padx=(5, 2))
+        ToolTip(self.float_btn, "Borderless window + pin on top")
+
+        # Three-dot menu keeps secondary actions out of the toolbar.
+        self.more_btn = tk.Menubutton(bar, text="⋮", **button_style)
+        self.more_menu = tk.Menu(self.more_btn, tearoff=False)
+        self.more_menu.add_command(label="Save", command=self.save, accelerator="Ctrl+S")
+        self.more_menu.add_command(label="Undo", command=self.undo, accelerator="Ctrl+Z", state="disabled")
+        self.more_menu.add_command(label="Redo", command=self.redo, accelerator="Ctrl+Y", state="disabled")
+        self.more_menu.add_separator()
+        self.more_menu.add_command(label="Rotate Left", command=lambda: self.rotate(False))
+        self.more_menu.add_command(label="Rotate Right", command=lambda: self.rotate(True))
+        self.more_menu.add_separator()
+        self.more_menu.add_command(label="Open Folder", command=self.open_folder)
+        self.more_menu.add_command(label="Copy to Clipboard   (C)", command=self.copy_to_clipboard)
+        self.more_menu.add_command(label="Open in Paint", command=self.open_in_paint)
+        self.more_menu.add_separator()
+        self.more_menu.add_checkbutton(
+            label="Show stroke icon overlay", variable=self.show_stroke_overlay,
+            command=self._toggle_stroke_overlay
+        )
+        self.more_menu.add_separator()
+        self.more_menu.add_command(label="Delete image", command=self.delete_image)
+        self.more_menu.add_separator()
+        self.more_menu.add_command(label="Help", command=self._show_help)
+        self.more_btn.configure(menu=self.more_menu)
+        ToolTip(self.more_btn, "More actions")
+
+        # Keep the overflow menu at the far right; status messages are not displayed.
+        self.more_btn.pack(side="right", padx=(5, 0))
+
+        self._update_tool_buttons()
+        self._update_color_buttons()
+        self._update_thickness_preview()
+
+        # On Windows, this color becomes a transparent hole in the top-level
+        # window so DWM's acrylic material can show through behind the canvas.
+        # The screenshot and annotations remain normal opaque canvas items.
+        self.canvas = tk.Canvas(
+            win, bg=getattr(self, "_acrylic_key_color", "#202733"),
+            highlightthickness=0, cursor="crosshair"
+        )
+        self.canvas.pack(side="top", fill="both", expand=True)
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.bind("<Motion>", self._on_canvas_motion)
+        self.canvas.bind("<KeyPress>", self._text_keypress)
+        self.canvas.bind("<Leave>", self._hide_cursor_stroke_preview)
+        self.canvas.bind("<Configure>", self._on_resize)
+        self.canvas.bind("<Control-MouseWheel>", self._on_ctrl_wheel)
+        self.canvas.bind("<Shift-MouseWheel>", self._on_shift_wheel)
+        # Linux wheel events, in addition to the Windows MouseWheel event.
+        self.canvas.bind("<Shift-Button-4>", lambda e: self._change_active_size(1))
+        self.canvas.bind("<Shift-Button-5>", lambda e: self._change_active_size(-1))
+        # Middle mouse button drag pans the displayed image.
+        self.canvas.bind("<ButtonPress-2>", self._pan_start)
+        self.canvas.bind("<B2-Motion>", self._pan_move)
+        self.canvas.bind("<ButtonRelease-2>", self._pan_end)
+
+        win.bind("<Control-z>", self.undo)
+        win.bind("<Control-y>", self.redo)
+        win.bind("<Control-s>", self.save)
+        win.bind("<KeyPress-c>", self.copy_to_clipboard)
+        win.bind("<KeyPress-C>", self.copy_to_clipboard)
+        win.bind("<Return>", self.apply_crop)
+        win.bind("<Escape>", self.cancel_crop)
+        win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
+        win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
+        for key, label, glyph, shortcut in self.TOOLS:
+            win.bind(f"<KeyPress-{shortcut.lower()}>", lambda e, k=key: self.select_tool(k))
+        # Number keys 1-9 set the stroke size directly (in pixels).
+        for size in range(1, 10):
+            win.bind(
+                f"<KeyPress-{size}>",
+                lambda e, s=size: self.set_stroke_size(s)
+            )
+        win.bind("<Left>", lambda e: self.rotate(False))
+        win.bind("<Right>", lambda e: self.rotate(True))
+        win.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _load_overlay_setting(self):
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                return bool(json.load(f).get("show_stroke_overlay", True))
+        except (OSError, ValueError, TypeError):
+            return True
+
+    def _save_overlay_setting(self):
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump({"show_stroke_overlay": bool(self.show_stroke_overlay.get())}, f, indent=2)
+        except OSError as exc:
+            print(f"Could not save ScreenOCR settings: {exc!r}")
+
+    def _toggle_stroke_overlay(self):
+        self._save_overlay_setting()
+        self._draw_stroke_overlay()
+
+    def _draw_stroke_overlay(self):
+        if not hasattr(self, "canvas"):
+            return
+        self.canvas.delete("stroke_overlay")
+        if not self.show_stroke_overlay.get() or self.borderless_mode:
+            return
+        size = self.thickness.get() * (self.HIGHLIGHT_FACTOR if self.tool.get() == "highlighter" else 1)
+        if self.tool.get() == "eraser":
+            fill = "#d1d5db"
+        elif self.tool.get() == "highlighter":
+            fill = self.HIGHLIGHT_COLOR
+        else:
+            fill = self.color
+        diameter = max(3, min(64, size * self.scale))
+        inset = max(12, diameter / 2 + 7)
+        x, y = inset, self.canvas.winfo_height() - inset
+        # Tk stipple gives the preview a translucent appearance without a separate window.
+        self.canvas.create_oval(
+            x - diameter / 2, y - diameter / 2,
+            x + diameter / 2, y + diameter / 2,
+            fill=fill, outline="#ffffff", width=1, stipple="gray50",
+            tags="stroke_overlay"
+        )
+
+    def _hide_cursor_stroke_preview(self, _event=None):
+        self.cursor_preview_pos = None
+        if hasattr(self, "canvas"):
+            self.canvas.delete("cursor_stroke_preview")
+
+    def _on_canvas_motion(self, event):
+        if self.drag_start is not None:
+            return
+        self.cursor_preview_pos = (event.x, event.y)
+        self._draw_cursor_stroke_preview()
+
+    def _draw_cursor_stroke_preview(self):
+        if not hasattr(self, "canvas"):
+            return
+        self.canvas.delete("cursor_stroke_preview")
+        if self.borderless_mode or self.drag_start is not None:
+            return
+        if self.tool.get() not in ("pen", "highlighter") or self.cursor_preview_pos is None:
+            return
+        cx, cy = self.cursor_preview_pos
+        # Match the rendered drawing width, including the highlighter multiplier.
+        factor = self.HIGHLIGHT_FACTOR if self.tool.get() == "highlighter" else 1
+        diameter = max(1, self.thickness.get() * factor * self.scale)
+        color = self.color
+        # Tk stipple approximates a 10% opacity fill while keeping the cursor visible.
+        self.canvas.create_oval(
+            cx - diameter / 2, cy - diameter / 2,
+            cx + diameter / 2, cy + diameter / 2,
+            fill=color, outline=color, width=1, stipple="gray12",
+            tags="cursor_stroke_preview"
+        )
+
+    def select_tool(self, key):
+        self.tool.set(key)
+        return "break"
+
+    def _update_tool_buttons(self):
+        for key, btn in self.tool_buttons.items():
+            active = self.tool.get() == key
+            btn.configure(
+                bg="#2563eb" if active else "#263244",
+                fg="#ffffff" if active else "#e5edf7",
+                activebackground="#1d4ed8" if active else "#3b4b63",
+                relief="flat"
+            )
+
+    def _update_color_buttons(self):
+        for color, btn in self.color_buttons.items():
+            selected = color.lower() == self.color.lower()
+            btn.configure(
+                relief="solid" if selected else "flat",
+                bd=2 if selected else 1,
+                highlightbackground="#ffffff" if selected else "#64748b",
+                highlightcolor="#ffffff" if selected else "#64748b"
+            )
+
+    def _update_thickness_preview(self):
+        if not hasattr(self, "stroke_preview"):
+            return
+        self.stroke_preview.delete("all")
+        size = max(2, min(22, self.thickness.get()))
+        cx = cy = 13
+        self.stroke_preview.create_oval(
+            cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2,
+            fill=self.color, outline=""
+        )
+        if hasattr(self, "thickness_scale"):
+            self._draw_stroke_slider()
+        if hasattr(self, "stroke_tip"):
+            self.stroke_tip.set_text(f"Stroke size: {self.thickness.get()} px")
+        if hasattr(self, "canvas"):
+            self._draw_stroke_overlay()
+            self._draw_cursor_stroke_preview()
+
+    def _draw_stroke_slider(self):
+        c = self.thickness_scale
+        c.delete("all")
+        x0, x1, y = 12, 178, 17
+        c.create_line(x0, y, x1, y, fill="#39465a", width=6, capstyle="round")
+        ratio = (self.thickness.get() - 1) / 39
+        knob_x = x0 + ratio * (x1 - x0)
+        c.create_line(x0, y, knob_x, y, fill="#3b82f6", width=6, capstyle="round")
+        c.create_oval(knob_x - 9, y - 9, knob_x + 9, y + 9,
+                      fill="#dbeafe", outline="#60a5fa", width=2)
+
+    def set_stroke_size(self, size):
+        """Set stroke thickness directly from the 1-9 keyboard shortcuts."""
+        self.thickness.set(size)
+        self._update_thickness_preview()
+        return "break"
+
+    def _set_stroke_from_x(self, x):
+        ratio = max(0.0, min(1.0, (x - 12) / 166))
+        self.thickness.set(max(1, min(40, int(round(1 + ratio * 39)))) )
+        self._update_thickness_preview()
+
+    def _stroke_slider_click(self, event):
+        self._set_stroke_from_x(event.x)
+
+    def _stroke_slider_hover(self, event):
+        ratio = max(0.0, min(1.0, (event.x - 12) / 166))
+        size = max(1, min(40, int(round(1 + ratio * 39))))
+        self.stroke_tip.set_text(f"Stroke size: {size} px")
+
+    def _select_eraser(self):
+        self.tool.set("eraser")
+
+
+    def toggle_borderless(self):
+        self.borderless_mode = not self.borderless_mode
+        self.win.overrideredirect(self.borderless_mode)
+        self.win.attributes("-topmost", self.borderless_mode)
+        self.float_btn.configure(
+            bg="#2563eb" if self.borderless_mode else "#263244",
+            fg="#ffffff"
+        )
+        if self.borderless_mode:
+            self.toolbar.pack_forget()
+            self.canvas.delete("stroke_overlay")
+            self._show_corner_grips()
+            self.status("Borderless + pinned · click image to restore")
+        else:
+            self._hide_corner_grips()
+            self.toolbar.pack(side="top", fill="x", before=self.canvas)
+            self.status("Normal window restored")
+            self.win.update_idletasks()
+            self.win.lift()
+            self._draw_stroke_overlay()
+
+    def _show_corner_grips(self):
+        self._hide_corner_grips()
+        for corner in ("nw", "ne", "sw", "se"):
+            grip = tk.Frame(self.win, bg="#64748b", width=15, height=15, cursor="fleur")
+            grip.place(
+                x=0 if "w" in corner else 1.0, y=0 if "n" in corner else 1.0,
+                anchor=corner, width=15, height=15, relx=0 if "w" in corner else 1,
+                rely=0 if "n" in corner else 1
+            )
+            grip.bind("<ButtonPress-1>", lambda e, c=corner: self._corner_press(e, c))
+            grip.bind("<B1-Motion>", self._corner_motion)
+            ToolTip(grip, "Drag to move · Shift+drag to resize")
+            self.corner_grips.append(grip)
+
+    def _hide_corner_grips(self):
+        for grip in self.corner_grips:
+            try:
+                grip.destroy()
+            except tk.TclError:
+                pass
+        self.corner_grips.clear()
+
+    def _corner_press(self, event, corner):
+        self.corner_drag = (
+            event.x_root, event.y_root, self.win.winfo_x(), self.win.winfo_y(),
+            self.win.winfo_width(), self.win.winfo_height(), corner,
+            bool(event.state & 0x0001)
+        )
+
+    def _corner_motion(self, event):
+        if not self.corner_drag:
+            return
+        sx, sy, wx, wy, ww, wh, corner, resizing = self.corner_drag
+        dx, dy = event.x_root - sx, event.y_root - sy
+        if resizing:
+            nw = max(820, ww + (dx if "e" in corner else -dx))
+            nh = max(420, wh + (dy if "s" in corner else -dy))
+            nx = wx if "w" in corner else wx + ww - nw
+            ny = wy if "n" in corner else wy + wh - nh
+            self.win.geometry(f"{nw}x{nh}+{nx}+{ny}")
+        else:
+            self.win.geometry(f"+{wx + dx}+{wy + dy}")
+
+    def _on_ctrl_wheel(self, event):
+        # Zoom around the pointer: the image point under the cursor remains
+        # stationary on screen as the scale changes.
+        old_scale = max(1e-9, self.scale)
+        old_ox, old_oy = self.ox, self.oy
+        factor = 1.12 if event.delta > 0 else 1 / 1.12
+        new_zoom = max(0.15, min(5.0, self.zoom_factor * factor))
+        if new_zoom == self.zoom_factor:
+            return "break"
+
+        self.zoom_factor = new_zoom
+        cw = max(self.canvas.winfo_width(), 50)
+        ch = max(self.canvas.winfo_height(), 50)
+        W, H = self.base.size
+        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        new_scale = max(0.05, fit_scale * self.zoom_factor)
+        ratio = new_scale / old_scale
+        self.ox = event.x - (event.x - old_ox) * ratio
+        self.oy = event.y - (event.y - old_oy) * ratio
+        self.refresh(fast=True)
+
+        if self.zoom_render_job:
+            self.win.after_cancel(self.zoom_render_job)
+        self.zoom_render_job = self.win.after(180, self._finish_zoom_render)
+        return "break"
+
+    def _finish_zoom_render(self):
+        self.zoom_render_job = None
+        self.refresh(fast=False)
+
+    def _change_stroke_size(self, amount):
+        self.set_stroke_size(max(1, min(40, self.thickness.get() + amount)))
+        return "break"
+
+    def _change_active_size(self, direction):
+        if self.text_edit is not None:
+            self._set_text_size(max(1, min(500, self.text_font_size + direction)))
+            return "break"
+        return self._change_stroke_size(direction)
+
+    def _on_shift_wheel(self, event):
+        # While text is active, Shift+wheel adjusts its font size; otherwise the brush.
+        direction = 1 if event.delta > 0 else -1
+        return self._change_active_size(direction)
+
+    def _pan_start(self, event):
+        self.pan_last = (event.x, event.y)
+        self.canvas.configure(cursor="fleur")
+        return "break"
+
+    def _pan_move(self, event):
+        if self.pan_last is None:
+            return "break"
+
+        dx = event.x - self.pan_last[0]
+        dy = event.y - self.pan_last[1]
+        self.pan_last = (event.x, event.y)
+
+        # Keep at least 10% of the displayed image visible along each axis.
+        # This allows up to 90% of the image to be panned beyond the canvas,
+        # while preventing the image from disappearing completely.
+        canvas_w = max(1, self.canvas.winfo_width())
+        canvas_h = max(1, self.canvas.winfo_height())
+        image_w = max(1, int(self.base.width * self.scale))
+        image_h = max(1, int(self.base.height * self.scale))
+
+        min_ox = -0.9 * image_w
+        max_ox = canvas_w - 0.1 * image_w
+        min_oy = -0.9 * image_h
+        max_oy = canvas_h - 0.1 * image_h
+
+        new_ox = min(max(self.ox + dx, min_ox), max_ox)
+        new_oy = min(max(self.oy + dy, min_oy), max_oy)
+        actual_dx = new_ox - self.ox
+        actual_dy = new_oy - self.oy
+
+        self.ox = new_ox
+        self.oy = new_oy
+        if actual_dx or actual_dy:
+            # Pan the screenshot and its annotations, but never the fixed
+            # frosted canvas backdrop. The background is tagged separately.
+            for item_id in self.canvas.find_all():
+                if "canvas_background" not in self.canvas.gettags(item_id):
+                    self.canvas.move(item_id, actual_dx, actual_dy)
+        return "break"
+
+    def _pan_end(self, event=None):
+        self.pan_last = None
+        self.canvas.configure(cursor="crosshair")
+        return "break"
+
+    def status(self, text):
+        # Intentionally silent: the editor has no status/message label.
+        return
+
+    def _tool_changed(self):
+        if self.text_edit is not None and self.tool.get() != "text":
+            self._commit_live_text()
+        self.cancel_crop()
+        self._update_tool_buttons()
+        if not self.color_touched:  # yellow for the highlighter, red otherwise
+            self._apply_color(self.HIGHLIGHT_COLOR if self.tool.get() == "highlighter" else self.DEFAULT_COLOR)
+        if hasattr(self, "canvas"):
+            self._draw_stroke_overlay()
+            self._draw_cursor_stroke_preview()
+
+    def _apply_color(self, c):
+        self.color = c
+        self.color_preview.config(bg=c) if hasattr(self, "color_preview") else None
+        self._update_color_buttons()
+        self._update_thickness_preview()
+
+    def set_color(self, c):
+        self.color_touched = True
+        self._apply_color(c)
+
+    def choose_color(self):
+        rgb, hex_color = colorchooser.askcolor(color=self.color, parent=self.win)
+        if hex_color:
+            self.set_color(hex_color)
+
+    # --------------------------- display ----------------------------
+    def _on_resize(self, event=None):
+        if self.resize_job:
+            self.win.after_cancel(self.resize_job)
+        self.resize_job = self.win.after(100, self.refresh)
+
+    def refresh(self, fast=False):
+        self.resize_job = None
+        cw = max(self.canvas.winfo_width(), 50)
+        ch = max(self.canvas.winfo_height(), 50)
+        W, H = self.base.size
+        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        self.scale = max(0.05, fit_scale * self.zoom_factor)
+        dw, dh = max(1, int(W * self.scale)), max(1, int(H * self.scale))
+        if not self.has_rendered_image:
+            # Center the screenshot once when the editor first appears.
+            self.ox = (cw - dw) // 2
+            self.oy = (ch - dh) // 2
+            self.has_rendered_image = True
+        else:
+            # Keep the user's last pan position across redraws (including edits,
+            # undo/redo, zoom-quality refreshes, and window resizes). Only clamp
+            # when needed to preserve the rule that at least 10% stays visible.
+            self.ox = min(max(self.ox, -0.9 * dw), cw - 0.1 * dw)
+            self.oy = min(max(self.oy, -0.9 * dh), ch - 0.1 * dh)
+        if self.scale == 1.0:
+            disp = self.base
+        else:
+            # Nearest-neighbour is intentionally used only for the transient
+            # wheel preview. It is substantially cheaper than filtered
+            # resampling; the debounced final pass restores Lanczos quality.
+            if fast:
+                disp = self.base.resize((dw, dh), Image.Resampling.NEAREST)
+            else:
+                disp = self.base.resize(
+                    (dw, dh), Image.Resampling.LANCZOS, reducing_gap=2.0
+                )
+        self.photo = ImageTk.PhotoImage(disp)
+        self.canvas.delete("all")
+        if not self.acrylic_enabled:
+            # Fallback for platforms/Windows builds without acrylic support.
+            cache_key = (cw, ch)
+            glass_bg = self.glass_background_cache.get(cache_key)
+            if glass_bg is None:
+                glass_bg = self._make_glass_background(cw, ch)
+                self.glass_background_cache = {cache_key: glass_bg}
+            self.canvas_bg_photo = ImageTk.PhotoImage(glass_bg)
+            self.canvas.create_image(
+                0, 0, image=self.canvas_bg_photo, anchor="nw", tags="canvas_background"
+            )
+        else:
+            # Leave the canvas background transparent so Windows DWM acrylic
+            # blurs/tints the actual desktop windows behind this canvas.
+            self.canvas_bg_photo = None
+        self.canvas.create_image(self.ox, self.oy, image=self.photo, anchor="nw")
+        self._draw_crop_box()
+        self._draw_stroke_overlay()
+        self._draw_cursor_stroke_preview()
+        if self.text_edit is not None:
+            self._update_live_text()
+
+    @staticmethod
+    def _make_glass_background(width, height):
+        """Create a subtle, frosted Liquid-Glass-inspired canvas backdrop."""
+        width, height = max(1, width), max(1, height)
+        # Deep blue-grey base with a restrained vertical light gradient.
+        top = (29, 39, 55)
+        bottom = (15, 22, 34)
+        gradient = Image.new("RGB", (1, height))
+        gradient_px = gradient.load()
+        denom = max(1, height - 1)
+        for y in range(height):
+            t = y / denom
+            # Slightly eased gradient keeps the center calm behind screenshots.
+            t = t * t * (3 - 2 * t)
+            gradient_px[0, y] = tuple(
+                int(top[i] * (1 - t) + bottom[i] * t) for i in range(3)
+            )
+        base = gradient.resize((width, height)).convert("RGBA")
+
+        # Soft, blurred highlights create the impression of light passing
+        # through layered glass without competing with the image being edited.
+        glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(glow)
+        draw.ellipse((-width * .18, -height * .48, width * .55, height * .58),
+                     fill=(104, 157, 205, 34))
+        draw.ellipse((width * .48, height * .42, width * 1.22, height * 1.35),
+                     fill=(76, 111, 163, 27))
+        draw.polygon([(0, height * .72), (width * .42, height * .42),
+                      (width * .78, height * .52), (width * .22, height)],
+                     fill=(143, 181, 214, 10))
+        glow = glow.filter(ImageFilter.GaussianBlur(max(18, int(min(width, height) * .09))))
+        base = Image.alpha_composite(base, glow)
+
+        # Very faint diagonal sheen and edge highlights add a glass-like finish.
+        sheen = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(sheen)
+        sd.line((0, 1, width, 1), fill=(220, 237, 255, 18), width=1)
+        sd.line((0, height - 2, width, height - 2), fill=(220, 237, 255, 8), width=1)
+        base = Image.alpha_composite(base, sheen)
+        return base.convert("RGB")
+
+    def _to_img(self, ex, ey):
+        W, H = self.base.size
+        x = (ex - self.ox) / self.scale
+        y = (ey - self.oy) / self.scale
+        return min(max(x, 0), W), min(max(y, 0), H)
+
+    def _to_canvas(self, p):
+        return p[0] * self.scale + self.ox, p[1] * self.scale + self.oy
+
+    @staticmethod
+    def _lighten(hex_color, amount=0.55):
+        r, g, b = hex_to_rgb(hex_color)
+        r, g, b = (int(v + (255 - v) * amount) for v in (r, g, b))
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    # ---------------------------- mouse -----------------------------
+    def on_press(self, e):
+        if self.borderless_mode:
+            self.toggle_borderless()
+            return
+        self.canvas.delete("tmp")
+        self.canvas.delete("cursor_stroke_preview")
+        self.cursor_preview_pos = None
+        p = self._to_img(e.x, e.y)
+        if self.text_edit is not None:
+            edit = self.text_edit
+            # Use the rendered text layer dimensions for hit-testing in both
+            # typing and floating states, so the transition is based on the
+            # actual visible textbox rather than an approximate Tk font box.
+            layer = self._make_text_layer(
+                edit["value"], self.text_font_size, self.text_color,
+                self.text_background_color if self._text_bg_var.get() else None
+            )
+            bx0, by0 = edit["canvas_x"] - 3, edit["canvas_y"] - 3
+            bx1 = edit["canvas_x"] + layer.width * self.scale + 3
+            by1 = edit["canvas_y"] + layer.height * self.scale + 3
+            inside_text = bx0 <= e.x <= bx1 and by0 <= e.y <= by1
+
+            if not edit.get("floating"):
+                if not inside_text:
+                    # First click outside ends typing and reveals the move
+                    # border/handle, but keeps the text editable/repositionable.
+                    edit["floating"] = True
+                    self._update_live_text()
+                return
+
+            # Once the move border is visible, clicking the text or its move
+            # handle starts repositioning. A second click outside confirms it.
+            icon_box = (bx1 - 3, by0 - 5, bx1 + 25, by0 + 22)
+            if (icon_box[0] <= e.x <= icon_box[2] and icon_box[1] <= e.y <= icon_box[3]) or inside_text:
+                edit["moving"] = True
+                edit["move_offset"] = (e.x - edit["canvas_x"], e.y - edit["canvas_y"])
+                return
+
+            self._commit_live_text()
+            return
+        if self.tool.get() == "text":
+            self.drag_start = None
+            self._start_live_text(p, e.x, e.y)
+            return
+        self.drag_start = p
+        self.points = [p]
+        self.shift_line = False
+        if self.tool.get() == "crop":
+            self.cancel_crop()
+
+    def on_drag(self, e):
+        if self.text_edit is not None and self.text_edit.get("moving"):
+            edit = self.text_edit
+            ox, oy = edit["move_offset"]
+            edit["position"] = self._to_img(e.x - ox, e.y - oy)
+            self._update_live_text()
+            return
+        if self.drag_start is None:
+            return
+        tool = self.tool.get()
+        p = self._to_img(e.x, e.y)
+        s = self.scale
+        t = self.thickness.get()
+
+        if tool in ("pen", "highlighter", "eraser"):
+            if tool in ("pen", "highlighter") and (e.state & 0x0001):
+                self.shift_line = True
+            if self.shift_line and tool in ("pen", "highlighter"):
+                self.canvas.delete("tmp")
+                color = self.color if tool == "pen" else self._lighten(self.color)
+                width = t * s * (self.HIGHLIGHT_FACTOR if tool == "highlighter" else 1)
+                self.canvas.create_line(
+                    *self._to_canvas(self.drag_start), *self._to_canvas(p),
+                    fill=color, width=max(1, width), capstyle="round", tags="tmp",
+                )
+                return
+            prev = self.points[-1]
+            self.points.append(p)
+            if tool == "pen":
+                color, width = self.color, t * s
+            elif tool == "eraser":
+                color, width = "#ffffff", t * s
+            else:  # translucent final highlighter; use a lighter live preview
+                color, width = self._lighten(self.color), t * self.HIGHLIGHT_FACTOR * s
+            self.canvas.create_line(
+                *self._to_canvas(prev), *self._to_canvas(p),
+                fill=color, width=max(1, width), capstyle="round", tags="tmp",
+            )
+            return
+
+        self.canvas.delete("tmp")
+        x0, y0 = self._to_canvas(self.drag_start)
+        x1, y1 = self._to_canvas(p)
+        width = max(1, t * s)
+        if tool == "line":
+            self.canvas.create_line(x0, y0, x1, y1, fill=self.color, width=width, capstyle="round", tags="tmp")
+        elif tool == "arrow":
+            self.canvas.create_line(
+                x0, y0, x1, y1, fill=self.color, width=width, arrow="last", capstyle="round", tags="tmp"
+            )
+        elif tool == "rect":
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline=self.color, width=width, tags="tmp")
+        elif tool == "ellipse":
+            self.canvas.create_oval(x0, y0, x1, y1, outline=self.color, width=width, tags="tmp")
+        elif tool == "crop":
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=2, tags="tmp")
+
+    def on_release(self, e):
+        if self.text_edit is not None and self.text_edit.get("moving"):
+            self.text_edit["moving"] = False
+            self._update_live_text()
+            return
+        if self.drag_start is None:
+            return
+        tool = self.tool.get()
+        p0 = self.drag_start
+        p1 = self._to_img(e.x, e.y)
+        self.drag_start = None
+        self.canvas.delete("tmp")
+
+        if tool == "crop":
+            self._set_crop_box(p0, p1)
+            return
+        if tool in ("pen", "highlighter", "eraser"):
+            pts = [p0, p1] if self.shift_line and tool in ("pen", "highlighter") else self.points
+        else:
+            if abs(p1[0] - p0[0]) < 2 and abs(p1[1] - p0[1]) < 2:
+                self._draw_cursor_stroke_preview()
+                return  # a click, not a drag
+            pts = [p0, p1]
+        self.push_history()
+        self.apply_shape(tool, pts)
+        self.after_change()
+        self.cursor_preview_pos = (e.x, e.y)
+        self._draw_cursor_stroke_preview()
+
+    # ------------------------------ text -----------------------------
+    def _show_help(self):
+        """Show a scrollable guide to editor shortcuts and tool behaviour."""
+        help_win = tk.Toplevel(self.win)
+        help_win.title("ScreenOCR Editor Help")
+        help_win.transient(self.win)
+        help_win.geometry("700x760")
+        help_win.minsize(560, 480)
+        help_win.configure(bg="#202733")
+
+        heading = tk.Label(
+            help_win, text="Editor shortcuts & tool guide",
+            bg="#202733", fg="#f1f5f9",
+            font=("Segoe UI", 15, "bold"), anchor="w"
+        )
+        heading.pack(fill="x", padx=18, pady=(16, 10))
+
+        body = tk.Frame(help_win, bg="#202733")
+        body.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+
+        scrollbar = tk.Scrollbar(body)
+        scrollbar.pack(side="right", fill="y")
+        guide = tk.Text(
+            body, wrap="word", yscrollcommand=scrollbar.set,
+            bg="#151b26", fg="#e5edf7", insertbackground="#ffffff",
+            relief="flat", padx=14, pady=12,
+            font=("Segoe UI", 10), spacing1=2, spacing3=5,
+            selectbackground="#365b8c", state="normal"
+        )
+        guide.pack(side="left", fill="both", expand=True)
+        scrollbar.configure(command=guide.yview)
+
+        guide.tag_configure("section", font=("Segoe UI", 11, "bold"),
+                            foreground="#93c5fd", spacing1=14, spacing3=8,
+                            lmargin1=2, lmargin2=2)
+        guide.tag_configure("shortcut", font=("Segoe UI", 10, "bold"),
+                            foreground="#fbbf24", spacing1=5)
+        guide.tag_configure("description", font=("Segoe UI", 10),
+                            foreground="#d7e0ec", lmargin1=14,
+                            lmargin2=14, spacing1=1, spacing3=7)
+
+        sections = [
+            ("TOOLS", [
+                ("Pen (P)", "Draw freehand using the selected color and stroke size."),
+                ("Highlighter (H)", "Draw translucent, thicker strokes. Its width is four times the selected stroke size."),
+                ("Line (L)", "Click and drag to draw a straight line."),
+                ("Arrow (A)", "Click and drag to draw an arrow pointing toward the end of the drag."),
+                ("Rectangle (R)", "Click and drag to draw a rectangle."),
+                ("Ellipse (O)", "Click and drag to draw an ellipse."),
+                ("Text (T)", "Click the image and type. Enter inserts a new line. Click outside once to show the selection border and move handle. Drag the text or handle to reposition it; click outside again or switch tools to confirm. Press Escape while typing or positioning to cancel."),
+                ("Eraser (E)", "Draw over the image to erase back to the original screenshot. Stroke size controls the eraser width."),
+                ("Shift + E", "Remove the entire line, highlight, shape, or text annotation touched by the eraser cursor. If the cursor overlaps multiple annotations, all touched annotations are removed."),
+                ("Crop (X)", "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to cancel the crop."),
+            ]),
+            ("DRAWING & APPEARANCE", [
+                ("Colors", "Click a visible color swatch to use it. Use ＋ to choose any custom color."),
+                ("Stroke slider", "Drag or click the Stroke slider to set brush/eraser thickness from 1 to 40 pixels."),
+                ("Number keys 1–9", "Set the stroke/eraser size directly to the number pressed."),
+                ("Shift + mouse wheel", "With an active text box, increase or decrease its font size (1–500 px). Otherwise, change the brush/eraser stroke size."),
+                ("Text settings (▾)", "Set an exact text font size, choose text color, toggle the background behind text, and choose its background color. New text defaults to 18 px."),
+            ]),
+            ("VIEW & NAVIGATION", [
+                ("Ctrl + mouse wheel", "Zoom in or out of the screenshot."),
+                ("Middle mouse drag", "Pan the screenshot around the editor. Up to 90% may move beyond the visible canvas, while at least 10% remains visible in each direction."),
+                ("Borderless / pin button (⬈)", "Toggle the borderless, always-on-top view. Use the corner grips to move the window; hold Shift while dragging a corner grip to resize it."),
+            ]),
+            ("EDITING & FILE ACTIONS", [
+                ("Ctrl + Z", "Undo the last edit."),
+                ("Ctrl + Y", "Redo the last undone edit."),
+                ("Ctrl + S", "Save the screenshot."),
+                ("C", "Copy the current screenshot to the clipboard."),
+                ("Left / Right arrow", "Rotate the screenshot left / right."),
+                ("Apply Crop", "Commit the selected crop area."),
+                ("Three-dot menu (⋮)", "Contains Save, Undo, Redo, Rotate, Open Folder, Copy to Clipboard, Open in Paint, overlay visibility, Delete image, and this Help guide."),
+            ]),
+        ]
+
+        for section_title, entries in sections:
+            guide.insert("end", section_title + "\n", "section")
+            for shortcut, description in entries:
+                guide.insert("end", shortcut + "\n", "shortcut")
+                guide.insert("end", description + "\n", "description")
+
+        guide.configure(state="disabled")
+        footer = tk.Frame(help_win, bg="#202733")
+        footer.pack(fill="x", padx=18, pady=(0, 16))
+        tk.Button(
+            footer, text="Close", command=help_win.destroy,
+            bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8",
+            activeforeground="#ffffff", relief="flat", bd=0,
+            padx=18, pady=7, cursor="hand2"
+        ).pack(side="right")
+
+        help_win.bind("<Escape>", lambda _event: help_win.destroy())
+        help_win.grab_set()
+        help_win.focus_set()
+
+    def _set_text_size(self, size):
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            return
+        if not 1 <= size <= 500:
+            messagebox.showwarning("Font size", "Enter a font size from 1 to 500 px.", parent=self.win)
+            return
+        self.text_font_size = size
+        if self.text_edit is not None:
+            self._update_live_text()
+
+    def _prompt_text_size(self):
+        size = simpledialog.askinteger(
+            "Text font size", "Font size (pixels):", parent=self.win,
+            initialvalue=self.text_font_size, minvalue=1, maxvalue=500
+        )
+        if size is not None:
+            self._set_text_size(size)
+
+    def _choose_text_color(self):
+        chosen = colorchooser.askcolor(color=self.text_color, parent=self.win)[1]
+        if chosen:
+            self.text_color = chosen
+            self._update_live_text()
+
+    def _choose_text_background(self):
+        chosen = colorchooser.askcolor(color=self.text_background_color, parent=self.win)[1]
+        if chosen:
+            self.text_background_color = chosen
+            self._update_live_text()
+
+    def _get_text_font(self, font_size):
+        from PIL import ImageFont
+        for font_path in (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"):
+            try:
+                return ImageFont.truetype(font_path, int(font_size))
+            except OSError:
+                pass
+        return ImageFont.load_default()
+
+    def _make_text_layer(self, value, font_size, color, background_color=None):
+        """Create a stable-origin text raster shared by preview and final rendering."""
+        font = self._get_text_font(font_size)
+        probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        spacing = max(2, int(font_size) // 5)
+        # Use the same top-left anchor for every edit state. In particular, do not
+        # offset the layer by each changing string's glyph bbox: that caused jumps.
+        lines = (value or " ").split("\n")
+        pad = max(4, int(font_size) // 4) if background_color else 0
+        # A fixed left safety margin accommodates glyphs with negative side bearings
+        # (for example italic/j) without changing the text's origin as it is typed.
+        margin = max(2, int(font_size) // 3)
+        sample_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
+        line_height = max(1, sample_box[3] - sample_box[1]) + spacing
+        boxes = [probe.textbbox((0, 0), line or " ", font=font, anchor="lt") for line in lines]
+        width = max(1, max(box[2] for box in boxes) + margin + pad * 2 + 3)
+        height = max(1, len(lines) * line_height - spacing + pad * 2 + 3)
+        layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        if background_color:
+            draw.rectangle((0, 0, width - 1, height - 1), fill=background_color)
+        for index, line in enumerate(lines):
+            draw.text((pad + margin, pad + index * line_height), line, fill=color,
+                      font=font, anchor="lt")
+        return layer
+
+    def _start_live_text(self, position, canvas_x, canvas_y):
+        self.text_edit = {
+            "position": position, "value": "", "canvas_x": canvas_x,
+            "canvas_y": canvas_y, "text_id": None, "preview_photo": None,
+            "caret_id": None, "cursor": 0, "floating": False, "moving": False,
+            "border_id": None, "move_icon_id": None, "move_offset": (0, 0),
+        }
+        self.canvas.focus_set()
+        self._update_live_text()
+
+    def _update_live_text(self):
+        if self.text_edit is None:
+            return
+        edit = self.text_edit
+        layer = self._make_text_layer(
+            edit["value"], self.text_font_size, self.text_color,
+            self.text_background_color if self._text_bg_var.get() else None
+        )
+        if self.scale != 1.0:
+            preview = layer.resize((max(1, round(layer.width * self.scale)),
+                                    max(1, round(layer.height * self.scale))), Image.Resampling.LANCZOS)
+        else:
+            preview = layer
+        edit["preview_photo"] = ImageTk.PhotoImage(preview)
+        x, y = self._to_canvas(edit["position"])
+        edit["canvas_x"], edit["canvas_y"] = x, y
+        if edit["text_id"] is not None:
+            self.canvas.delete(edit["text_id"])
+        edit["text_id"] = self.canvas.create_image(x, y, image=edit["preview_photo"], anchor="nw", tags=("live_text",))
+
+        # Compute the caret with the exact same PIL font and anchor as the raster.
+        font = self._get_text_font(self.text_font_size)
+        before = edit["value"][:edit["cursor"]]
+        lines = before.split("\n")
+        spacing = max(2, int(self.text_font_size) // 5)
+        probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        line_index = len(lines) - 1
+        prefix = lines[-1]
+        prefix_box = probe.textbbox((0, 0), prefix, font=font, anchor="lt")
+        font_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
+        line_height = max(1, font_box[3] - font_box[1]) + spacing
+        margin = max(2, int(self.text_font_size) // 3)
+        pad = max(4, int(self.text_font_size) // 4) if self._text_bg_var.get() else 0
+        caret_x = x + ((pad + margin + prefix_box[2]) * self.scale)
+        caret_y = y + ((pad + line_index * line_height) * self.scale)
+        if edit["caret_id"] is not None:
+            self.canvas.delete(edit["caret_id"])
+        edit["caret_id"] = None
+        if not edit.get("floating"):
+            edit["caret_id"] = self.canvas.create_line(
+                caret_x, caret_y, caret_x, caret_y + max(1, (font_box[3] - font_box[1]) * self.scale),
+                fill=self.text_color, width=1, tags=("live_text_caret",)
+            )
+        self._draw_text_selection()
+
+    def _draw_text_selection(self):
+        edit = self.text_edit
+        if edit is None:
+            return
+        for key in ("border_id", "move_icon_id"):
+            if edit.get(key) is not None:
+                self.canvas.delete(edit[key])
+                edit[key] = None
+        if not edit.get("floating"):
+            return
+        x, y = edit["canvas_x"], edit["canvas_y"]
+        layer = self._make_text_layer(edit["value"], self.text_font_size, self.text_color,
+                                      self.text_background_color if self._text_bg_var.get() else None)
+        w, h = layer.width * self.scale, layer.height * self.scale
+        edit["bounds"] = (x - 3, y - 3, x + w + 3, y + h + 3)
+        edit["border_id"] = self.canvas.create_rectangle(*edit["bounds"], outline="#4da3ff", width=1,
+                                                         tags=("text_selection",))
+        ix, iy = x + w + 5, y - 5
+        edit["move_icon_id"] = self.canvas.create_text(ix, iy, text="✥", fill="white",
+                                                       font=("Segoe UI", 12, "bold"), anchor="nw",
+                                                       tags=("text_move_icon",))
+        self.canvas.tag_raise("text_selection")
+        self.canvas.tag_raise("text_move_icon")
+
+    def _text_keypress(self, event):
+        if self.text_edit is None:
+            return
+        edit = self.text_edit
+        value = edit["value"]
+        cursor = edit["cursor"]
+        if event.keysym == "Escape":
+            self._cancel_live_text()
+        elif event.keysym == "Return":
+            # Enter always inserts a newline; leaving the textbox controls
+            # the transition to the move/confirm stage.
+            edit["value"] = value[:cursor] + "\n" + value[cursor:]
+            edit["cursor"] += 1
+            self._update_live_text()
+        elif event.keysym == "BackSpace":
+            if cursor > 0:
+                edit["value"] = value[:cursor-1] + value[cursor:]
+                edit["cursor"] -= 1
+                self._update_live_text()
+        elif event.keysym == "Delete":
+            if cursor < len(value):
+                edit["value"] = value[:cursor] + value[cursor+1:]
+                self._update_live_text()
+        elif event.keysym == "Left":
+            edit["cursor"] = max(0, cursor - 1)
+            self._update_live_text()
+        elif event.keysym == "Right":
+            edit["cursor"] = min(len(value), cursor + 1)
+            self._update_live_text()
+        elif event.keysym == "Home":
+            edit["cursor"] = value.rfind("\n", 0, cursor) + 1
+            self._update_live_text()
+        elif event.keysym == "End":
+            line_end = value.find("\n", cursor)
+            edit["cursor"] = len(value) if line_end < 0 else line_end
+            self._update_live_text()
+        elif event.keysym in ("Up", "Down", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return "break"
+        elif event.char and event.char.isprintable():
+            edit["value"] = value[:cursor] + event.char + value[cursor:]
+            edit["cursor"] += len(event.char)
+            self._update_live_text()
+        return "break"
+
+    def _commit_live_text(self):
+        if self.text_edit is None:
+            return
+        edit = self.text_edit
+        value = edit["value"]
+        self.canvas.delete("live_text")
+        self.canvas.delete("live_text_caret")
+        self.text_edit = None
+        if not value.strip():
+            return
+        self.push_history()
+        # Use the original image-space click coordinate; the exact raster used
+        # in the preview is also used for the final composite.
+        self._render_text(
+            value, edit["position"], self.text_font_size, self.text_color,
+            self.text_background_color if self._text_bg_var.get() else None
+        )
+        self.after_change()
+        self.canvas.focus_set()
+
+    def _cancel_live_text(self):
+        if self.text_edit is None:
+            return
+        self.canvas.delete("live_text")
+        self.canvas.delete("live_text_caret")
+        self.text_edit = None
+        self.canvas.focus_set()
+
+    def _render_text(self, value, position, font_size, color, background_color=None):
+        """Composite the same raster shown in the live preview onto the screenshot."""
+        layer = self._make_text_layer(value, font_size, color, background_color)
+        x, y = int(round(position[0])), int(round(position[1]))
+        self._add_annotation(layer, (x, y))
+
+    def _add_annotation(self, layer, position):
+        """Store an annotation as its own cropped RGBA layer and composite it."""
+        x, y = int(round(position[0])), int(round(position[1]))
+        l, t = max(0, x), max(0, y)
+        r, b = min(self.base.width, x + layer.width), min(self.base.height, y + layer.height)
+        if r <= l or b <= t:
+            return
+        patch = layer.crop((l - x, t - y, r - x, b - y))
+        if patch.getbbox() is None:
+            return
+        self.annotations.append({"box": (l, t, r, b), "layer": patch})
+        self.base.alpha_composite(patch, (l, t))
+
+    def _rebuild_from_annotations(self):
+        self.base = self.original.copy()
+        for item in self.annotations:
+            self.base.alpha_composite(item["layer"], item["box"][:2])
+
+    def erase_annotation_at_cursor(self, event=None):
+        """Shift+E removes every whole annotation touched by the eraser cursor."""
+        if self.text_edit is not None:
+            self._commit_live_text()
+        if not self.annotations or self.cursor_preview_pos is None:
+            return "break"
+        cx, cy = self._to_img(*self.cursor_preview_pos)
+        radius = max(1.0, self.thickness.get() / 2)
+        hit_indices = []
+        for i, item in enumerate(self.annotations):
+            l, t, r, b = item["box"]
+            x0, y0 = max(l, int(cx - radius)), max(t, int(cy - radius))
+            x1, y1 = min(r, int(cx + radius) + 1), min(b, int(cy + radius) + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            alpha = item["layer"].getchannel("A").crop((x0-l, y0-t, x1-l, y1-t))
+            mask = Image.new("L", (x1-x0, y1-y0), 0)
+            md = ImageDraw.Draw(mask)
+            md.ellipse((cx-radius-x0, cy-radius-y0, cx+radius-x0, cy+radius-y0), fill=255)
+            if ImageChops.multiply(alpha, mask).getbbox():
+                hit_indices.append(i)
+        if hit_indices:
+            self.push_history()
+            for i in reversed(hit_indices):
+                self.annotations.pop(i)
+            self._rebuild_from_annotations()
+            self.after_change()
+        return "break"
+
+    # --------------------------- drawing ----------------------------
+    def _paint(self, bbox, rgb, alpha, draw_fn):
+        """Draw a shape as an anti-aliased mask inside bbox and paint rgb through it."""
+        W, H = self.base.size
+        l, t, r, b = bbox
+        l, t, r, b = max(0, l), max(0, t), min(W, r), min(H, b)
+        if r <= l or b <= t:
+            return
+        w, h = r - l, b - t
+        area = w * h
+        ss = 3 if area <= 1_500_000 else 2 if area <= 6_000_000 else 1  # supersampling
+        mask = Image.new("L", (w * ss, h * ss), 0)
+        d = ImageDraw.Draw(mask)
+        draw_fn(d, lambda pt: ((pt[0] - l) * ss, (pt[1] - t) * ss), ss)
+        if ss > 1:
+            mask = mask.resize((w, h), Image.LANCZOS)
+        if alpha < 255:
+            mask = mask.point(lambda v: v * alpha // 255)
+        layer = Image.new("RGBA", (w, h), tuple(rgb) + (0,))
+        layer.putalpha(mask)
+        self._add_annotation(layer, (l, t))
+
+    @staticmethod
+    def _stroke(d, P, ww):
+        r = ww / 2
+        if len(P) == 1:
+            x, y = P[0]
+            d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+            return
+        d.line(P, fill=255, width=ww, joint="curve")
+        for x, y in (P[0], P[-1]):  # round end caps
+            d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+
+    @staticmethod
+    def _arrow(d, a, b, ww):
+        (x0, y0), (x1, y1) = a, b
+        length = math.hypot(x1 - x0, y1 - y0)
+        if length < 1:
+            return
+        ang = math.atan2(y1 - y0, x1 - x0)
+        head = min(ww * 4, max(length * 0.8, ww))
+        spread = math.radians(28)
+        sx, sy = x1 - math.cos(ang) * head * 0.6, y1 - math.sin(ang) * head * 0.6
+        d.line([(x0, y0), (sx, sy)], fill=255, width=ww)
+        r = ww / 2
+        d.ellipse((x0 - r, y0 - r, x0 + r, y0 + r), fill=255)
+        left = (x1 - head * math.cos(ang - spread), y1 - head * math.sin(ang - spread))
+        right = (x1 - head * math.cos(ang + spread), y1 - head * math.sin(ang + spread))
+        d.polygon([(x1, y1), left, right], fill=255)
+
+    def apply_shape(self, tool, pts):
+        if tool == "eraser":
+            self.erase_shape(pts)
+            return
+        t = self.thickness.get()
+        rgb = hex_to_rgb(self.color)
+        if tool == "highlighter":
+            width, alpha = t * self.HIGHLIGHT_FACTOR, self.HIGHLIGHT_ALPHA
+        else:
+            width, alpha = t, 255
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        pad = int(width * (4 if tool == "arrow" else 1)) + 6
+        bbox = (int(min(xs)) - pad, int(min(ys)) - pad, int(max(xs)) + pad + 1, int(max(ys)) + pad + 1)
+
+        def draw(d, tx, ss):
+            ww = max(1, int(round(width * ss)))
+            P = [tx(p) for p in pts]
+            if tool in ("pen", "highlighter", "eraser"):
+                self._stroke(d, P, ww)
+            elif tool == "line":
+                self._stroke(d, [P[0], P[-1]], ww)
+            elif tool == "arrow":
+                self._arrow(d, P[0], P[-1], ww)
+            elif tool in ("rect", "ellipse"):
+                (x0, y0), (x1, y1) = P[0], P[-1]
+                box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                if tool == "rect":
+                    d.rectangle(box, outline=255, width=ww)
+                else:
+                    d.ellipse(box, outline=255, width=ww)
+
+        self._paint(bbox, rgb, alpha, draw)
+
+    def erase_shape(self, pts):
+        """Restore original screenshot pixels along a round-capped eraser stroke."""
+        radius = max(1, self.thickness.get() / 2)
+        pad = int(radius) + 2
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        bbox = (max(0, int(min(xs)) - pad), max(0, int(min(ys)) - pad),
+                min(self.base.width, int(max(xs)) + pad + 1),
+                min(self.base.height, int(max(ys)) + pad + 1))
+        l, t, r, b = bbox
+        if r <= l or b <= t:
+            return
+        mask = Image.new("L", (r-l, b-t), 0)
+        d = ImageDraw.Draw(mask)
+        local = [(int(x-l), int(y-t)) for x, y in pts]
+        width = max(1, int(self.thickness.get()))
+        if len(local) == 1:
+            x, y = local[0]; rr = width / 2
+            d.ellipse((x-rr, y-rr, x+rr, y+rr), fill=255)
+        else:
+            d.line(local, fill=255, width=width, joint="curve")
+            rr = width / 2
+            for x, y in (local[0], local[-1]):
+                d.ellipse((x-rr, y-rr, x+rr, y+rr), fill=255)
+        # Keep the independently tracked layers in sync with pixel erasing.
+        updated = []
+        for item in self.annotations:
+            il, it, ir, ib = item["box"]
+            x0, y0, x1, y1 = max(l, il), max(t, it), min(r, ir), min(b, ib)
+            if x1 > x0 and y1 > y0:
+                layer = item["layer"].copy()
+                alpha = layer.getchannel("A")
+                erase_part = mask.crop((x0-l, y0-t, x1-l, y1-t))
+                alpha_part = alpha.crop((x0-il, y0-it, x1-il, y1-it))
+                alpha_part = ImageChops.subtract(alpha_part, erase_part)
+                alpha.paste(alpha_part, (x0-il, y0-it))
+                layer.putalpha(alpha)
+                if alpha.getbbox():
+                    updated.append({"box": item["box"], "layer": layer})
+            else:
+                updated.append(item)
+        self.annotations = updated
+        original_patch = self.original.crop(bbox)
+        self.base.paste(original_patch, (l, t), mask)
+
+    # ----------------------- crop / rotate / undo -------------------
+    def _set_crop_box(self, p0, p1):
+        l, r = sorted((p0[0], p1[0]))
+        t, b = sorted((p0[1], p1[1]))
+        if r - l < 4 or b - t < 4:
+            self.cancel_crop()
+            return
+        self.crop_box = (int(l), int(t), int(r), int(b))
+        self.apply_crop_btn.config(state="normal")
+        self._draw_crop_box()
+        self.status("Press Enter or click 'Apply crop'  (Esc cancels)")
+
+    def _draw_crop_box(self):
+        self.canvas.delete("crop")
+        if not self.crop_box:
+            return
+        l, t, r, b = self.crop_box
+        x0, y0 = self._to_canvas((l, t))
+        x1, y1 = self._to_canvas((r, b))
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline="black", width=3, tags="crop")
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=1, tags="crop")
+
+    def cancel_crop(self, event=None):
+        self.crop_box = None
+        self.canvas.delete("crop")
+        self.apply_crop_btn.config(state="disabled")
+
+    def apply_crop(self, event=None):
+        if not self.crop_box:
+            return
+        self.push_history()
+        l, t, r, b = self.crop_box
+        cropped = []
+        for item in self.annotations:
+            il, it, ir, ib = item["box"]
+            nl, nt, nr, nb = max(il, l), max(it, t), min(ir, r), min(ib, b)
+            if nr > nl and nb > nt:
+                patch = item["layer"].crop((nl-il, nt-it, nr-il, nb-it))
+                cropped.append({"box": (nl-l, nt-t, nr-l, nb-t), "layer": patch})
+        self.annotations = cropped
+        self.original = self.original.crop(self.crop_box)
+        self._rebuild_from_annotations()
+        self.cancel_crop()
+        self.after_change()
+
+    def rotate(self, clockwise):
+        self.push_history()
+        self.cancel_crop()
+        method = Image.Transpose.ROTATE_270 if clockwise else Image.Transpose.ROTATE_90
+        W, H = self.base.size
+        transformed = []
+        for item in self.annotations:
+            l, t, r, b = item["box"]
+            full = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            full.alpha_composite(item["layer"], (l, t))
+            full = full.transpose(method)
+            bbox = full.getbbox()
+            if bbox:
+                transformed.append({"box": bbox, "layer": full.crop(bbox)})
+        self.annotations = transformed
+        self.original = self.original.transpose(method)
+        self._rebuild_from_annotations()
+        self.after_change()
+
+    def push_history(self):
+        self.undo_stack.append(self.base.copy())
+        self.original_undo_stack.append(self.original.copy())
+        self.annotation_undo_stack.append([{ "box": a["box"], "layer": a["layer"].copy() } for a in self.annotations])
+        if len(self.undo_stack) > self.MAX_UNDO:
+            self.undo_stack.pop(0)
+            self.original_undo_stack.pop(0)
+            self.annotation_undo_stack.pop(0)
+        self.redo_stack.clear()
+        self.original_redo_stack.clear()
+        self.annotation_redo_stack.clear()
+
+    def undo(self, event=None):
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self.base)
+        self.original_redo_stack.append(self.original)
+        self.annotation_redo_stack.append([{ "box": a["box"], "layer": a["layer"].copy() } for a in self.annotations])
+        self.base = self.undo_stack.pop()
+        self.original = self.original_undo_stack.pop()
+        self.annotations = self.annotation_undo_stack.pop()
+        self.cancel_crop()
+        self.after_change()
+
+    def redo(self, event=None):
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self.base)
+        self.original_undo_stack.append(self.original)
+        self.annotation_undo_stack.append([{ "box": a["box"], "layer": a["layer"].copy() } for a in self.annotations])
+        self.base = self.redo_stack.pop()
+        self.original = self.original_redo_stack.pop()
+        self.annotations = self.annotation_redo_stack.pop()
+        self.cancel_crop()
+        self.after_change()
+
+    # ------------------- clipboard sync / save / close --------------
+    def after_change(self):
+        self.refresh()
+        self.more_menu.entryconfigure(1, state="normal" if self.undo_stack else "disabled")
+        self.more_menu.entryconfigure(2, state="normal" if self.redo_stack else "disabled")
+        if self.copy_job:
+            self.win.after_cancel(self.copy_job)
+        self.copy_job = self.win.after(150, self._copy_now)  # small debounce
+
+    def _copy_now(self):
+        self.copy_job = None
+        try:
+            copy_image_to_clipboard(self.base)
+            # Clipboard copy is intentionally silent to keep the UI uncluttered.
+        except Exception as exc:
+            print(f"Clipboard copy failed: {exc!r}")
+            self.status("Clipboard copy failed")
+
+    def copy_to_clipboard(self, event=None):
+        try:
+            if self.copy_job:
+                self.win.after_cancel(self.copy_job)
+                self.copy_job = None
+            copy_image_to_clipboard(self.base)
+            # Clipboard copy is intentionally silent to keep the UI uncluttered.
+        except Exception as exc:
+            self.status("Clipboard copy failed")
+            print(f"Clipboard copy failed: {exc!r}")
+        return "break"
+
+    def open_folder(self):
+        try:
+            os.startfile(os.path.dirname(os.path.abspath(self.path)))
+        except Exception as exc:
+            self.status("Could not open folder")
+            print(f"Open folder failed: {exc!r}")
+
+    def open_in_paint(self):
+        try:
+            self.save()
+            subprocess.Popen(["mspaint.exe", self.path])
+        except Exception as exc:
+            self.status("Could not open Paint")
+            print(f"Open in Paint failed: {exc!r}")
+
+    def delete_image(self):
+        if not messagebox.askyesno("Delete screenshot",
+                                   "Permanently delete this screenshot file?", parent=self.win):
+            return
+        try:
+            os.remove(self.path)
+            self.status("Image file deleted")
+        except Exception as exc:
+            self.status("Delete failed")
+            print(f"Delete image failed: {exc!r}")
+
+    def save(self, event=None):
+        """Overwrite the original screenshot file with the edited image."""
+        try:
+            self.base.convert("RGB").save(self.path)
+            self.status(f"Saved {os.path.basename(self.path)}")
+        except Exception as exc:
+            print(f"Save failed: {exc!r}")
+            self.status("Save failed")
+
+    def close(self):
+        self._hide_corner_grips()
+        if self.copy_job:  # don't lose a pending clipboard update
+            self.win.after_cancel(self.copy_job)
+            self._copy_now()
+        self.win.destroy()
+
+
+# ------------------------------ Windows OCR (F2) ----------------------------
+async def _recognize(img):
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    if engine is None:
+        raise RuntimeError(
+            "No Windows OCR engine available. Add a language in "
+            "Settings > Time & language > Language & region."
+        )
+
+    # Upscaling small captures helps accuracy, but stay under the engine's size limit
+    limit = OcrEngine.max_image_dimension
+    if max(img.width, img.height) * 2 <= limit:
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    stream = InMemoryRandomAccessStream()
+    writer = DataWriter(stream)
+    writer.write_bytes(buf.getvalue())
+    await writer.store_async()
+    await writer.flush_async()
+    writer.detach_stream()
+    stream.seek(0)
+
+    decoder = await BitmapDecoder.create_async(stream)
+    bitmap = await decoder.get_software_bitmap_async()
+    result = await engine.recognize_async(bitmap)
+    return result.text
+
+
+def ocr_region(left, top, width, height):
+    try:
+        img = grab_image(left, top, width, height)
+        text = asyncio.run(_recognize(img)).strip()
+    except Exception as exc:
+        print(f"OCR failed: {exc!r}")
+        notify("ScreenOCR error", str(exc)[:200])
+        return
+
+    if text:
+        pyperclip.copy(text)
+        print(f"Copied {len(text)} characters to clipboard:\n{text}\n")
+        notify("Copied to clipboard", text[:120])
+    else:
+        print("No text found in the selected area.\n")
+        notify("ScreenOCR", "No text found in the selected area.")
+
+
+# ------------------------------ selection overlay ---------------------------
+class Selector:
+    """Full-screen dim overlay that follows the mouse while the hotkey is held."""
+
+    def __init__(self, root):
+        self.root = root
+        self.win = None
+        self.canvas = None
+        self.rect = None
+        self.start = None
+        self.mode = None
+        self.origin = (0, 0)
+
+    @property
+    def active(self):
+        return self.win is not None
+
+    def begin(self, mode, start):
+        if self.active:
+            return
+        with mss.mss() as sct:
+            m = sct.monitors[0]  # all monitors combined
+        self.origin = (m["left"], m["top"])
+        self.start = start
+        self.mode = mode
+
+        self.win = tk.Toplevel(self.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        try:
+            self.win.attributes("-alpha", 0.25)
+        except tk.TclError:
+            pass
+        self.win.configure(bg="black")
+        self.win.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
+        self.canvas = tk.Canvas(self.win, bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.win.update_idletasks()
+        self._make_click_through()
+
+        color = "#00ff88" if mode == "ocr" else "#4da6ff"  # green = text, blue = screenshot
+        sx, sy = self._to_canvas(*start)
+        self.rect = self.canvas.create_rectangle(sx, sy, sx, sy, outline=color, width=2)
+        self._tick()
+
+    def _make_click_through(self):
+        """Don't steal focus or mouse input from the app underneath."""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            GWL_EXSTYLE = -20
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
+            style |= 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        except Exception:
+            pass
+
+    def _to_canvas(self, x, y):
+        return x - self.origin[0], y - self.origin[1]
+
+    def _tick(self):
+        if not self.active:
+            return
+        cx, cy = self._to_canvas(*cursor_pos())
+        sx, sy = self._to_canvas(*self.start)
+        self.canvas.coords(self.rect, sx, sy, cx, cy)
+        self.root.after(15, self._tick)
+
+    def finish(self, end):
+        global last_shot_region
+        if not self.active:
+            return
+        x1, y1 = self.start
+        x2, y2 = end
+        left, top = min(x1, x2), min(y1, y2)
+        width, height = abs(x2 - x1), abs(y2 - y1)
+        mode = self.mode
+        if mode == "ocr":
+            action = ocr_region
+        else:
+            def action(l, t, w, h):
+                save_screenshot(l, t, w, h, preview=True)
+        self.close()
+        if width > 5 and height > 5:
+            if mode == "shot":
+                last_shot_region = (left, top, width, height)
+            # short delay so the overlay is gone before we capture
+            self.root.after(150, lambda: action(left, top, width, height))
+
+    def close(self):
+        if self.win:
+            self.win.destroy()
+        self.win = self.canvas = self.rect = self.start = self.mode = None
+
+
+# ------------------------------- tray icon ----------------------------------
+def make_icon_image(active):
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    bg = (0, 150, 90, 255) if active else (120, 120, 120, 255)
+    d.rounded_rectangle((2, 2, 61, 61), radius=12, fill=bg)
+    d.rectangle((14, 16, 50, 48), outline="white", width=4)
+    for x, y in ((14, 16), (50, 16), (14, 48), (50, 48)):
+        d.rectangle((x - 5, y - 5, x + 5, y + 5), fill="white")
+    return img
+
+
+def refresh_tray():
+    """Update icon color, tooltip and menu labels to match the current state."""
+    if icon is None:
+        return
+    active = (not all_paused) and (shot_enabled or ocr_enabled)
+    icon.icon = make_icon_image(active)
+    if all_paused:
+        state = "all paused"
+    else:
+        state = (
+            f"Screenshot {'on' if shot_enabled else 'off'}, "
+            f"OCR {'on' if ocr_enabled else 'off'}"
+        )
+    icon.title = f"ScreenOCR - {state}"
+    icon.update_menu()
+
+
+def on_toggle_all(tray_icon, item):
+    # Only flips the master switch: the individual F1/F2 switches keep their state,
+    # so resuming brings back exactly what was on/off before.
+    global all_paused
+    all_paused = not all_paused
+    refresh_tray()
+
+
+def on_toggle_shot(tray_icon, item):
+    global shot_enabled
+    shot_enabled = not shot_enabled
+    refresh_tray()
+
+
+def on_toggle_ocr(tray_icon, item):
+    global ocr_enabled
+    ocr_enabled = not ocr_enabled
+    refresh_tray()
+
+
+def on_quit(tray_icon, item):
+    events.put(("quit",))
+
+
+# ------------------------------ single instance -----------------------------
+_mutex_handle = None  # keep a reference so the mutex lives as long as the app
+
+
+def ensure_single_instance():
+    """Exit right away if another copy of ScreenOCR is already running."""
+    global _mutex_handle
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    _mutex_handle = kernel32.CreateMutexW(None, False, "Local\\ScreenOCR_SingleInstance")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "ScreenOCR is already running. Look for its icon in the system tray.",
+            "ScreenOCR",
+            0x40,  # information icon
+        )
+        sys.exit(1)
+
+
+# ----------------------------------- main -----------------------------------
+def main():
+    global listener, icon, tk_root
+
+    ensure_single_instance()
+
+    root = tk.Tk()
+    root.withdraw()
+    tk_root = root
+    selector = Selector(root)
+
+    listener = keyboard.Listener(win32_event_filter=keyboard_filter)
+    listener.start()
+
+    menu = pystray.Menu(
+        # default=True -> this runs when you left-click the tray icon
+        pystray.MenuItem(
+            lambda item: "Resume all" if all_paused else "Pause all",
+            on_toggle_all,
+            default=True,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            lambda item: "Pause Screenshot (F1, F3)" if shot_enabled else "Resume Screenshot (F1, F3)",
+            on_toggle_shot,
+            enabled=lambda item: not all_paused,
+        ),
+        pystray.MenuItem(
+            lambda item: "Pause Screenshot OCR (F2)" if ocr_enabled else "Resume Screenshot OCR (F2)",
+            on_toggle_ocr,
+            enabled=lambda item: not all_paused,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit", on_quit),
+    )
+    icon = pystray.Icon(
+        "ScreenOCR", make_icon_image(True), "ScreenOCR - Screenshot on, OCR on", menu
+    )
+    icon.run_detached()
+
+    def poll():
+        try:
+            while True:
+                ev = events.get_nowait()
+                kind = ev[0]
+                if kind == "press":
+                    selector.begin(ev[1], ev[2])
+                elif kind == "release":
+                    selector.finish(ev[1])
+                elif kind == "cancel":
+                    selector.close()
+                elif kind == "repeat":
+                    repeat_last_screenshot(root)
+                elif kind == "quit":
+                    selector.close()
+                    listener.stop()
+                    icon.stop()
+                    root.quit()
+                    return
+        except queue.Empty:
+            pass
+        root.after(15, poll)
+
+    print("ScreenOCR running (see tray icon). F1 = screenshot, F2 = copy text (hold, move mouse, release), F3 = repeat last screenshot area.")
+    root.after(15, poll)
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            listener.stop()
+            icon.stop()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
