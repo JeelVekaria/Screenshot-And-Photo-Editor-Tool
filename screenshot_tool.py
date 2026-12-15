@@ -39,7 +39,7 @@ import subprocess
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import colorchooser, messagebox, simpledialog
+from tkinter import colorchooser, messagebox
 
 import mss
 import pyperclip
@@ -594,6 +594,7 @@ class ImageEditor:
         self.thickness = tk.IntVar(master=self.win, value=4)
         self.status_var = tk.StringVar(master=self.win, value="")
         self._text_bg_var = tk.BooleanVar(master=self.win, value=self.text_background_enabled)
+        self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
         self.settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screen_ocr_settings.json")
         self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=self._load_overlay_setting())
         self._build_ui()
@@ -664,6 +665,8 @@ class ImageEditor:
         bar = tk.Frame(win, bg="#151b26", padx=8, pady=7)
         self.toolbar = bar
         bar.pack(side="top", fill="x")
+        content = tk.Frame(win, bg="#202733")
+        content.pack(side="top", fill="both", expand=True)
 
         button_style = {
             "font": ("Segoe UI Symbol", 11),
@@ -687,37 +690,13 @@ class ImageEditor:
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
         for key, label, glyph, shortcut in self.TOOLS:
-            if key == "text":
-                text_group = tk.Frame(tools_frame, bg="#151b26")
-                text_group.pack(side="left", padx=2)
-                btn = tk.Button(
-                    text_group, text=glyph, command=lambda: self.tool.set("text"),
-                    **button_style
-                )
-                btn.pack(side="left")
-                self.tool_buttons[key] = btn
-                settings_btn = tk.Menubutton(text_group, text="▾", **button_style)
-                settings_menu = tk.Menu(settings_btn, tearoff=False)
-                size_menu = tk.Menu(settings_menu, tearoff=False)
-                settings_menu.add_command(label="Font size…", command=self._prompt_text_size)
-                settings_menu.add_command(label="Text color…", command=self._choose_text_color)
-                settings_menu.add_checkbutton(
-                    label="Background behind text", onvalue=True, offvalue=False,
-                    variable=self._text_bg_var
-                )
-                settings_menu.add_command(label="Background color…", command=self._choose_text_background)
-                settings_btn.configure(menu=settings_menu)
-                settings_btn.pack(side="left", padx=(1, 0))
-                ToolTip(btn, "Text  ·  T  ·  click image, then type")
-                ToolTip(settings_btn, "Text settings")
-            else:
-                btn = tk.Button(
-                    tools_frame, text=glyph, command=lambda k=key: self.tool.set(k),
-                    **button_style
-                )
-                btn.pack(side="left", padx=2)
-                self.tool_buttons[key] = btn
-                ToolTip(btn, f"{label}  ·  {shortcut}")
+            btn = tk.Button(
+                tools_frame, text=glyph, command=lambda k=key: self.tool.set(k),
+                **button_style
+            )
+            btn.pack(side="left", padx=2)
+            self.tool_buttons[key] = btn
+            ToolTip(btn, f"{label}  ·  {shortcut}")
         self.apply_crop_btn = tk.Button(
             tools_frame, text="✓", command=self.apply_crop,
             state="disabled", **button_style
@@ -813,14 +792,75 @@ class ImageEditor:
         self._update_color_buttons()
         self._update_thickness_preview()
 
+        self.text_options_panel = tk.Frame(
+            content, bg="#151b26", width=184, padx=12, pady=14
+        )
+        self.text_options_panel.pack_propagate(False)
+        tk.Label(
+            self.text_options_panel, text="TEXT OPTIONS", bg="#151b26",
+            fg="#93c5fd", font=("Segoe UI", 9, "bold"), anchor="w"
+        ).pack(fill="x", pady=(0, 10))
+        tk.Frame(self.text_options_panel, bg="#39465a", height=1).pack(fill="x", pady=(0, 12))
+
+        tk.Label(
+            self.text_options_panel, text="Font size (px)", bg="#151b26",
+            fg="#aebbd0", font=("Segoe UI", 9), anchor="w"
+        ).pack(fill="x", pady=(0, 5))
+        text_size = tk.Spinbox(
+            self.text_options_panel, from_=1, to=500, width=8,
+            textvariable=self.text_size_var, command=self._apply_text_size_entry,
+            bg="#263244", fg="#e5edf7", insertbackground="#ffffff",
+            relief="flat", bd=0, font=("Segoe UI", 10),
+            highlightthickness=1, highlightbackground="#39465a",
+            highlightcolor="#4da3ff"
+        )
+        text_size.pack(fill="x", pady=(0, 14))
+        text_size.bind("<Return>", self._apply_text_size_entry)
+        text_size.bind("<FocusOut>", self._apply_text_size_entry)
+
+        def add_text_color_control(label, color, command):
+            tk.Label(
+                self.text_options_panel, text=label, bg="#151b26",
+                fg="#aebbd0", font=("Segoe UI", 9), anchor="w"
+            ).pack(fill="x", pady=(0, 5))
+            row = tk.Frame(self.text_options_panel, bg="#151b26")
+            row.pack(fill="x", pady=(0, 14))
+            swatch = tk.Label(
+                row, bg=color, width=3, height=1,
+                highlightthickness=1, highlightbackground="#64748b"
+            )
+            swatch.pack(side="left", padx=(0, 8))
+            tk.Button(
+                row, text="Choose…", command=command,
+                bg="#263244", fg="#e5edf7", activebackground="#3b4b63",
+                activeforeground="#ffffff", relief="flat", bd=0,
+                padx=8, pady=4, cursor="hand2"
+            ).pack(side="left", fill="x", expand=True)
+            return swatch
+
+        self.text_color_swatch = add_text_color_control(
+            "Text color", self.text_color, self._choose_text_color
+        )
+        tk.Checkbutton(
+            self.text_options_panel, text="Background fill",
+            variable=self._text_bg_var, command=self._update_live_text,
+            bg="#151b26", fg="#e5edf7", activebackground="#151b26",
+            activeforeground="#ffffff", selectcolor="#263244",
+            font=("Segoe UI", 9), anchor="w", padx=0
+        ).pack(fill="x", pady=(0, 12))
+        self.text_background_swatch = add_text_color_control(
+            "Background color", self.text_background_color,
+            self._choose_text_background
+        )
+
         # On Windows, this color becomes a transparent hole in the top-level
         # window so DWM's acrylic material can show through behind the canvas.
         # The screenshot and annotations remain normal opaque canvas items.
         self.canvas = tk.Canvas(
-            win, bg=getattr(self, "_acrylic_key_color", "#202733"),
+            content, bg=getattr(self, "_acrylic_key_color", "#202733"),
             highlightthickness=0, cursor="crosshair"
         )
-        self.canvas.pack(side="top", fill="both", expand=True)
+        self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
@@ -1221,6 +1261,11 @@ class ImageEditor:
             self._commit_live_text()
         self.cancel_crop()
         self._update_tool_buttons()
+        if self.tool.get() == "text":
+            if not self.text_options_panel.winfo_manager():
+                self.text_options_panel.pack(side="left", fill="y", before=self.canvas)
+        else:
+            self.text_options_panel.pack_forget()
         if not self.color_touched:  # yellow for the highlighter, red otherwise
             self._apply_color(self.HIGHLIGHT_COLOR if self.tool.get() == "highlighter" else self.DEFAULT_COLOR)
         if hasattr(self, "canvas"):
@@ -1617,27 +1662,32 @@ class ImageEditor:
             messagebox.showwarning("Font size", "Enter a font size from 1 to 500 px.", parent=self.win)
             return
         self.text_font_size = size
+        self.text_size_var.set(str(size))
         if self.text_edit is not None:
             self._update_live_text()
 
-    def _prompt_text_size(self):
-        size = simpledialog.askinteger(
-            "Text font size", "Font size (pixels):", parent=self.win,
-            initialvalue=self.text_font_size, minvalue=1, maxvalue=500
-        )
-        if size is not None:
-            self._set_text_size(size)
+    def _apply_text_size_entry(self, event=None):
+        try:
+            size = int(self.text_size_var.get())
+        except ValueError:
+            self.text_size_var.set(str(self.text_font_size))
+            return "break"
+        self._set_text_size(size)
+        self.text_size_var.set(str(self.text_font_size))
+        return "break"
 
     def _choose_text_color(self):
         chosen = colorchooser.askcolor(color=self.text_color, parent=self.win)[1]
         if chosen:
             self.text_color = chosen
+            self.text_color_swatch.configure(bg=chosen)
             self._update_live_text()
 
     def _choose_text_background(self):
         chosen = colorchooser.askcolor(color=self.text_background_color, parent=self.win)[1]
         if chosen:
             self.text_background_color = chosen
+            self.text_background_swatch.configure(bg=chosen)
             self._update_live_text()
 
     def _get_text_font(self, font_size):
