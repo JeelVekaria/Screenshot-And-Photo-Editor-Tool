@@ -553,6 +553,9 @@ class ImageEditor:
         self.color_touched = False       # True once the user picks a colour themselves
         self.scale = 1.0
         self.zoom_factor = 1.0
+        self.zoom_target = 1.0
+        self.zoom_anchor = (0, 0, 0, 0)
+        self.zoom_last_frame = time.monotonic()
         self.borderless_mode = False
         self.corner_grips = []
         self.corner_drag = None
@@ -569,7 +572,7 @@ class ImageEditor:
         self.crop_box = None
         self.copy_job = None
         self.resize_job = None
-        self.zoom_preview_job = None
+        self.zoom_animation_job = None
         self.glass_background_cache = {}
         self.pan_last = None
         self.text_color = "#ffffff"
@@ -1071,32 +1074,49 @@ class ImageEditor:
             self.win.geometry(f"+{wx + dx}+{wy + dy}")
 
     def _on_ctrl_wheel(self, event):
-        # Zoom around the pointer: the image point under the cursor remains
-        # stationary on screen as the scale changes.
-        old_scale = max(1e-9, self.scale)
-        old_ox, old_oy = self.ox, self.oy
+        # Keep the image point under the pointer stationary through the animation.
         factor = 1.12 if event.delta > 0 else 1 / 1.12
-        new_zoom = max(0.15, min(5.0, self.zoom_factor * factor))
-        if new_zoom == self.zoom_factor:
+        target = max(0.15, min(5.0, self.zoom_target * factor))
+        if target == self.zoom_target:
             return "break"
 
-        self.zoom_factor = new_zoom
+        current_scale = max(1e-9, self.scale)
+        anchor_x, anchor_y = event.x, event.y
+        image_x = (anchor_x - self.ox) / current_scale
+        image_y = (anchor_y - self.oy) / current_scale
+        self.zoom_anchor = (anchor_x, anchor_y, image_x, image_y)
+        self.zoom_target = target
+        if self.zoom_animation_job is None:
+            self.zoom_last_frame = time.monotonic()
+            self.zoom_animation_job = self.win.after(16, self._animate_zoom)
+        return "break"
+
+    def _animate_zoom(self):
+        self.zoom_animation_job = None
+        now = time.monotonic()
+        elapsed = min(0.05, max(0.001, now - self.zoom_last_frame))
+        self.zoom_last_frame = now
+
+        current_log = math.log(self.zoom_factor)
+        target_log = math.log(self.zoom_target)
+        alpha = 1.0 - math.exp(-elapsed / 0.045)
+        next_log = current_log + (target_log - current_log) * alpha
+        if abs(target_log - next_log) < 0.001:
+            self.zoom_factor = self.zoom_target
+        else:
+            self.zoom_factor = math.exp(next_log)
+
         cw = max(self.canvas.winfo_width(), 50)
         ch = max(self.canvas.winfo_height(), 50)
         W, H = self.base.size
         fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
-        new_scale = max(0.05, fit_scale * self.zoom_factor)
-        ratio = new_scale / old_scale
-        self.ox = event.x - (event.x - old_ox) * ratio
-        self.oy = event.y - (event.y - old_oy) * ratio
-        self.scale = new_scale
-        if self.zoom_preview_job is None:
-            self.zoom_preview_job = self.win.after(16, self._render_zoom_preview)
-        return "break"
-
-    def _render_zoom_preview(self):
-        self.zoom_preview_job = None
+        self.scale = max(0.05, fit_scale * self.zoom_factor)
+        anchor_x, anchor_y, image_x, image_y = self.zoom_anchor
+        self.ox = anchor_x - image_x * self.scale
+        self.oy = anchor_y - image_y * self.scale
         self.refresh()
+        if self.zoom_factor != self.zoom_target:
+            self.zoom_animation_job = self.win.after(16, self._animate_zoom)
 
     def _change_stroke_size(self, amount):
         self.set_stroke_size(max(1, min(40, self.thickness.get() + amount)))
@@ -1147,6 +1167,14 @@ class ImageEditor:
         self.ox = new_ox
         self.oy = new_oy
         if actual_dx or actual_dy:
+            if self.zoom_animation_job is not None:
+                anchor_x, anchor_y, _, _ = self.zoom_anchor
+                current_scale = max(1e-9, self.scale)
+                self.zoom_anchor = (
+                    anchor_x, anchor_y,
+                    (anchor_x - self.ox) / current_scale,
+                    (anchor_y - self.oy) / current_scale,
+                )
             if self.scale > 1.0:
                 cw = max(1, self.canvas.winfo_width())
                 ch = max(1, self.canvas.winfo_height())
@@ -2151,9 +2179,9 @@ class ImageEditor:
 
     def close(self):
         self._hide_corner_grips()
-        if self.zoom_preview_job:
-            self.win.after_cancel(self.zoom_preview_job)
-            self.zoom_preview_job = None
+        if self.zoom_animation_job:
+            self.win.after_cancel(self.zoom_animation_job)
+            self.zoom_animation_job = None
         if self.copy_job:  # don't lose a pending clipboard update
             self.win.after_cancel(self.copy_job)
             self._copy_now()
