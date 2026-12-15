@@ -312,9 +312,8 @@ def _no_activate(win):
 
 class PreviewToast:
     """Bottom-right popup like Snipping Tool's: thumbnail, X button, click to edit,
-    drag/swipe to the right to dismiss."""
+    click-and-drag right to dismiss."""
 
-    TIMEOUT_MS = 8000
     THUMB = (336, 190)
 
     def __init__(self, root, img, path):
@@ -322,7 +321,7 @@ class PreviewToast:
         self.img = img
         self.path = path
         self.closed = False
-        self.after_id = None
+        self._press_active = False
         self._press_x = 0
         self._moved = False
 
@@ -351,7 +350,7 @@ class PreviewToast:
         pic = tk.Label(card, image=self.photo, bg=bg, cursor="hand2")
         pic.pack(padx=10)
         hint = tk.Label(
-            card, text="Click to edit  \u2022  swipe right to dismiss",
+            card, text="Click to edit  \u2022  drag right to dismiss",
             fg="#9a9a9a", bg=bg, font=("Segoe UI", 9),
         )
         hint.pack(pady=(4, 8))
@@ -360,17 +359,19 @@ class PreviewToast:
         _no_activate(self.win)
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         _, _, right, bottom = work_area()
-        self.x = right - w - 16
+        self.width = w
+        self.screen_right = right
+        self.x = right - w - 32
         self.y = bottom - h - 16
-        self.win.geometry(f"{w}x{h}+{right}+{self.y}")  # start just off the right edge
+        start_x = right - w
+        self.win.geometry(f"{w}x{h}+{start_x}+{self.y}")
 
         for widget in (self.win, card, header, title, pic, hint):  # everything except the X
             widget.bind("<ButtonPress-1>", self._press)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._release)
 
-        self._slide(right, self.x)
-        self.after_id = root.after(self.TIMEOUT_MS, self.dismiss)
+        self._slide(start_x, self.x)
 
     # --- animation ---
     def _slide(self, x_from, x_to, on_done=None, steps=8):
@@ -388,54 +389,54 @@ class PreviewToast:
                 on_done()
         step(0)
 
-    def _cancel_timer(self):
-        if self.after_id is not None:
-            try:
-                self.root.after_cancel(self.after_id)
-            except Exception:
-                pass
-            self.after_id = None
-
-    # --- mouse: click = open editor, drag right = dismiss ---
+    # --- mouse: click = open editor, click-and-drag right = dismiss ---
     def _press(self, e):
+        self._press_active = True
         self._press_x = e.x_root
         self._moved = False
-        self._cancel_timer()
 
     def _drag(self, e):
+        if not self._press_active or self.closed:
+            return
         dx = e.x_root - self._press_x
         if abs(dx) > 4:
             self._moved = True
-        if self._moved:
-            self.win.geometry(f"+{self.x + max(dx, 0)}+{self.y}")
+        if dx > 4:
+            self._press_active = False
+            self.dismiss()
 
     def _release(self, e):
+        if not self._press_active:
+            return
+        self._press_active = False
+        if self.closed:
+            return
         dx = e.x_root - self._press_x
+        if dx > 4:
+            self.dismiss()
+            return
         if not self._moved:
             self.open_editor()
-        elif dx > 90:
-            self.dismiss()
-        else:  # not swiped far enough: snap back
-            self.win.geometry(f"+{self.x}+{self.y}")
-            self.after_id = self.root.after(self.TIMEOUT_MS, self.dismiss)
 
     # --- closing ---
     def dismiss(self):
-        """Slide out to the right, then close."""
+        """Slide to the edge of this monitor, then close without entering another."""
         if self.closed:
             return
         self.closed = True
-        self._cancel_timer()
+        self._press_active = False
         try:
             current = self.win.winfo_x()
         except tk.TclError:
             return
-        self._slide(current, work_area()[2] + 20, on_done=self.destroy, steps=6)
+        self._slide(
+            current, self.screen_right - self.width,
+            on_done=self.destroy, steps=6
+        )
 
     def destroy(self):
         global current_toast
         self.closed = True
-        self._cancel_timer()
         try:
             self.win.destroy()
         except tk.TclError:
@@ -1106,8 +1107,8 @@ class ImageEditor:
         sx, sy, wx, wy, ww, wh, corner, resizing = self.corner_drag
         dx, dy = event.x_root - sx, event.y_root - sy
         if resizing:
-            nw = max(820, ww + (dx if "e" in corner else -dx))
-            nh = max(420, wh + (dy if "s" in corner else -dy))
+            nw = max(220, ww + (dx if "e" in corner else -dx))
+            nh = max(220, wh + (dy if "s" in corner else -dy))
             nx = wx if "w" in corner else wx + ww - nw
             ny = wy if "n" in corner else wy + wh - nh
             self.win.geometry(f"{nw}x{nh}+{nx}+{ny}")
