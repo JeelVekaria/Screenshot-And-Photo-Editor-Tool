@@ -1060,11 +1060,13 @@ class ImageEditor:
             fg="#ffffff"
         )
         if self.borderless_mode:
+            self.win.minsize(100, 100)
             self.toolbar.pack_forget()
             self.canvas.delete("stroke_overlay")
             self._show_corner_grips()
             self.status("Borderless + pinned · click image to restore")
         else:
+            self.win.minsize(420, 420)
             self._hide_corner_grips()
             self.toolbar.pack(side="top", fill="x", before=self.content)
             self.status("Normal window restored")
@@ -1107,10 +1109,10 @@ class ImageEditor:
         sx, sy, wx, wy, ww, wh, corner, resizing = self.corner_drag
         dx, dy = event.x_root - sx, event.y_root - sy
         if resizing:
-            nw = max(220, ww + (dx if "e" in corner else -dx))
-            nh = max(220, wh + (dy if "s" in corner else -dy))
-            nx = wx if "w" in corner else wx + ww - nw
-            ny = wy if "n" in corner else wy + wh - nh
+            nw = max(100, ww + (dx if "e" in corner else -dx))
+            nh = max(100, wh + (dy if "s" in corner else -dy))
+            nx = wx + ww - nw if "w" in corner else wx
+            ny = wy + wh - nh if "n" in corner else wy
             self.win.geometry(f"{nw}x{nh}+{nx}+{ny}")
         else:
             self.win.geometry(f"+{wx + dx}+{wy + dy}")
