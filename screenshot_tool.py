@@ -524,10 +524,10 @@ class ImageEditor:
         ("highlighter", "Highlighter", "▰", "H"),
         ("line", "Line", "／", "L"),
         ("arrow", "Arrow", "➜", "A"),
-        ("rect", "Rectangle", "▱", "R"),
+        ("rect", "Rectangle", "⬜", "R"),
         ("ellipse", "Ellipse", "◯", "O"),
         ("text", "Text", "T", "T"),
-        ("eraser", "Eraser", "▱", "E"),
+        ("eraser", "Eraser", "⌫", "E"),
         ("crop", "Crop", "⌗", "X"),
     ]
     COLORS = ["#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#000000", "#ffffff"]
@@ -1707,21 +1707,31 @@ class ImageEditor:
         # Use the same top-left anchor for every edit state. In particular, do not
         # offset the layer by each changing string's glyph bbox: that caused jumps.
         lines = (value or " ").split("\n")
-        pad = max(4, int(font_size) // 4) if background_color else 0
+        pad_x = max(4, int(font_size) // 4) if background_color else 0
+        pad_top = 3 if background_color else 0
+        pad_bottom = 1 if background_color else 0
         # A fixed left safety margin accommodates glyphs with negative side bearings
         # (for example italic/j) without changing the text's origin as it is typed.
         margin = max(2, int(font_size) // 3)
         sample_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
         line_height = max(1, sample_box[3] - sample_box[1]) + spacing
         boxes = [probe.textbbox((0, 0), line or " ", font=font, anchor="lt") for line in lines]
-        width = max(1, max(box[2] for box in boxes) + margin + pad * 2 + 3)
-        height = max(1, len(lines) * line_height - spacing + pad * 2 + 3)
+        width = max(1, max(box[2] for box in boxes) + margin + pad_x * 2 + 3)
+        height_padding = 0 if background_color else 3
+        height = max(
+            1, len(lines) * line_height - spacing + pad_top + pad_bottom + height_padding
+        )
         layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
         if background_color:
-            draw.rectangle((0, 0, width - 1, height - 1), fill=background_color)
+            text_left = pad_x + margin + min(box[0] for box in boxes)
+            text_right = pad_x + margin + max(box[2] for box in boxes) - 1
+            draw.rectangle(
+                (max(0, text_left - 2), 0, min(width - 1, text_right + 2), height - 1),
+                fill=background_color
+            )
         for index, line in enumerate(lines):
-            draw.text((pad + margin, pad + index * line_height), line, fill=color,
+            draw.text((pad_x + margin, pad_top + index * line_height), line, fill=color,
                       font=font, anchor="lt")
         return layer
 
@@ -1767,9 +1777,11 @@ class ImageEditor:
         font_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
         line_height = max(1, font_box[3] - font_box[1]) + spacing
         margin = max(2, int(self.text_font_size) // 3)
-        pad = max(4, int(self.text_font_size) // 4) if self._text_bg_var.get() else 0
-        caret_x = x + ((pad + margin + prefix_box[2]) * self.scale)
-        caret_y = y + ((pad + line_index * line_height) * self.scale)
+        has_background = self._text_bg_var.get()
+        pad_x = max(4, int(self.text_font_size) // 4) if has_background else 0
+        pad_top = 3 if has_background else 0
+        caret_x = x + ((pad_x + margin + prefix_box[2]) * self.scale)
+        caret_y = y + ((pad_top + line_index * line_height) * self.scale)
         if edit["caret_id"] is not None:
             self.canvas.delete(edit["caret_id"])
         edit["caret_id"] = None
