@@ -560,6 +560,7 @@ class ImageEditor:
         self.oy = 0
         self.has_rendered_image = False  # center only on the initial render
         self.photo = None
+        self.photo_bounds = None
         self.canvas_bg_photo = None
         self.drag_start = None
         self.points = []
@@ -568,7 +569,7 @@ class ImageEditor:
         self.crop_box = None
         self.copy_job = None
         self.resize_job = None
-        self.zoom_render_job = None
+        self.zoom_preview_job = None
         self.glass_background_cache = {}
         self.pan_last = None
         self.text_color = "#ffffff"
@@ -840,7 +841,7 @@ class ImageEditor:
         win.bind("<KeyPress-c>", self.copy_to_clipboard)
         win.bind("<KeyPress-C>", self.copy_to_clipboard)
         win.bind("<Return>", self.apply_crop)
-        win.bind("<Escape>", self.cancel_crop)
+        win.bind("<Escape>", self.close_and_copy)
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
         for key, label, glyph, shortcut in self.TOOLS:
@@ -1088,16 +1089,14 @@ class ImageEditor:
         ratio = new_scale / old_scale
         self.ox = event.x - (event.x - old_ox) * ratio
         self.oy = event.y - (event.y - old_oy) * ratio
-        self.refresh(fast=True)
-
-        if self.zoom_render_job:
-            self.win.after_cancel(self.zoom_render_job)
-        self.zoom_render_job = self.win.after(180, self._finish_zoom_render)
+        self.scale = new_scale
+        if self.zoom_preview_job is None:
+            self.zoom_preview_job = self.win.after(16, self._render_zoom_preview)
         return "break"
 
-    def _finish_zoom_render(self):
-        self.zoom_render_job = None
-        self.refresh(fast=False)
+    def _render_zoom_preview(self):
+        self.zoom_preview_job = None
+        self.refresh()
 
     def _change_stroke_size(self, amount):
         self.set_stroke_size(max(1, min(40, self.thickness.get() + amount)))
@@ -1148,6 +1147,31 @@ class ImageEditor:
         self.ox = new_ox
         self.oy = new_oy
         if actual_dx or actual_dy:
+            if self.scale > 1.0:
+                cw = max(1, self.canvas.winfo_width())
+                ch = max(1, self.canvas.winfo_height())
+                left, top, right, bottom = self.photo_bounds or (0, 0, 0, 0)
+                image_right = self.ox + int(self.base.width * self.scale)
+                image_bottom = self.oy + int(self.base.height * self.scale)
+                visible_left, visible_top = max(0, self.ox), max(0, self.oy)
+                visible_right = min(cw, image_right)
+                visible_bottom = min(ch, image_bottom)
+                if (
+                    self.photo_bounds is None
+                    or (visible_right > visible_left and
+                        (visible_left < left + actual_dx or visible_right > right + actual_dx))
+                    or (visible_bottom > visible_top and
+                        (visible_top < top + actual_dy or visible_bottom > bottom + actual_dy))
+                ):
+                    self.refresh()
+                    return
+
+            if self.photo_bounds is not None:
+                left, top, right, bottom = self.photo_bounds
+                self.photo_bounds = (
+                    left + actual_dx, top + actual_dy,
+                    right + actual_dx, bottom + actual_dy,
+                )
             # Pan the screenshot and its annotations, but never the fixed
             # frosted canvas backdrop. The background is tagged separately.
             for item_id in self.canvas.find_all():
@@ -1196,7 +1220,7 @@ class ImageEditor:
             self.win.after_cancel(self.resize_job)
         self.resize_job = self.win.after(100, self.refresh)
 
-    def refresh(self, fast=False):
+    def refresh(self):
         self.resize_job = None
         cw = max(self.canvas.winfo_width(), 50)
         ch = max(self.canvas.winfo_height(), 50)
@@ -1211,32 +1235,44 @@ class ImageEditor:
             self.has_rendered_image = True
         else:
             # Keep the user's last pan position across redraws (including edits,
-            # undo/redo, zoom-quality refreshes, and window resizes). Only clamp
+            # undo/redo, and window resizes). Only clamp
             # when needed to preserve the rule that at least 10% stays visible.
             self.ox = min(max(self.ox, -0.9 * dw), cw - 0.1 * dw)
             self.oy = min(max(self.oy, -0.9 * dh), ch - 0.1 * dh)
+        image_x, image_y = self.ox, self.oy
         if self.scale == 1.0:
             disp = self.base
+        elif self.scale > 1.0:
+            # Only resample the visible viewport; avoid allocating a huge
+            # full-resolution zoomed image for every wheel event.
+            margin_x, margin_y = cw // 4, ch // 4
+            x0 = max(0, min(dw, math.floor(-margin_x - self.ox)))
+            y0 = max(0, min(dh, math.floor(-margin_y - self.oy)))
+            x1 = max(x0, min(dw, math.ceil(cw + margin_x - self.ox)))
+            y1 = max(y0, min(dh, math.ceil(ch + margin_y - self.oy)))
+            box = (x0 * W / dw, y0 * H / dh, x1 * W / dw, y1 * H / dh)
+            disp = self.base.resize(
+                (max(1, x1 - x0), max(1, y1 - y0)),
+                Image.Resampling.BICUBIC,
+                box=box,
+            )
+            image_x += x0
+            image_y += y0
         else:
-            # Nearest-neighbour is intentionally used only for the transient
-            # wheel preview. It is substantially cheaper than filtered
-            # resampling; the debounced final pass restores Lanczos quality.
-            if fast:
-                disp = self.base.resize((dw, dh), Image.Resampling.NEAREST)
-            else:
-                disp = self.base.resize(
-                    (dw, dh), Image.Resampling.LANCZOS, reducing_gap=2.0
-                )
+            disp = self.base.resize(
+                (dw, dh), Image.Resampling.BICUBIC, reducing_gap=2.0
+            )
         self.photo = ImageTk.PhotoImage(disp)
         self.canvas.delete("all")
         if not self.acrylic_enabled:
             # Fallback for platforms/Windows builds without acrylic support.
             cache_key = (cw, ch)
-            glass_bg = self.glass_background_cache.get(cache_key)
-            if glass_bg is None:
+            background_photo = self.glass_background_cache.get(cache_key)
+            if background_photo is None:
                 glass_bg = self._make_glass_background(cw, ch)
-                self.glass_background_cache = {cache_key: glass_bg}
-            self.canvas_bg_photo = ImageTk.PhotoImage(glass_bg)
+                background_photo = ImageTk.PhotoImage(glass_bg)
+                self.glass_background_cache = {cache_key: background_photo}
+            self.canvas_bg_photo = background_photo
             self.canvas.create_image(
                 0, 0, image=self.canvas_bg_photo, anchor="nw", tags="canvas_background"
             )
@@ -1244,7 +1280,10 @@ class ImageEditor:
             # Leave the canvas background transparent so Windows DWM acrylic
             # blurs/tints the actual desktop windows behind this canvas.
             self.canvas_bg_photo = None
-        self.canvas.create_image(self.ox, self.oy, image=self.photo, anchor="nw")
+        self.canvas.create_image(image_x, image_y, image=self.photo, anchor="nw")
+        self.photo_bounds = (
+            image_x, image_y, image_x + disp.width, image_y + disp.height
+        )
         self._draw_crop_box()
         self._draw_stroke_overlay()
         self._draw_cursor_stroke_preview()
@@ -1493,10 +1532,10 @@ class ImageEditor:
                 ("Arrow (A)", "Click and drag to draw an arrow pointing toward the end of the drag."),
                 ("Rectangle (R)", "Click and drag to draw a rectangle."),
                 ("Ellipse (O)", "Click and drag to draw an ellipse."),
-                ("Text (T)", "Click the image and type. Enter inserts a new line. Click outside once to show the selection border and move handle. Drag the text or handle to reposition it; click outside again or switch tools to confirm. Press Escape while typing or positioning to cancel."),
+                ("Text (T)", "Click the image and type. Enter inserts a new line. Click outside once to show the selection border and move handle. Drag the text or handle to reposition it; click outside again or switch tools to confirm. Press Escape to close the editor and copy the image."),
                 ("Eraser (E)", "Draw over the image to erase back to the original screenshot. Stroke size controls the eraser width."),
                 ("Shift + E", "Remove the entire line, highlight, shape, or text annotation touched by the eraser cursor. If the cursor overlaps multiple annotations, all touched annotations are removed."),
-                ("Crop (X)", "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to cancel the crop."),
+                ("Crop (X)", "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to close the editor and copy the image."),
             ]),
             ("DRAWING & APPEARANCE", [
                 ("Colors", "Click a visible color swatch to use it. Use ＋ to choose any custom color."),
@@ -1694,7 +1733,7 @@ class ImageEditor:
         value = edit["value"]
         cursor = edit["cursor"]
         if event.keysym == "Escape":
-            self._cancel_live_text()
+            return self.close_and_copy(event)
         elif event.keysym == "Return":
             # Enter always inserts a newline; leaving the textbox controls
             # the transition to the move/confirm stage.
@@ -2070,6 +2109,11 @@ class ImageEditor:
             print(f"Clipboard copy failed: {exc!r}")
         return "break"
 
+    def close_and_copy(self, event=None):
+        self.copy_to_clipboard()
+        self.close()
+        return "break"
+
     def open_folder(self):
         try:
             os.startfile(os.path.dirname(os.path.abspath(self.path)))
@@ -2107,6 +2151,9 @@ class ImageEditor:
 
     def close(self):
         self._hide_corner_grips()
+        if self.zoom_preview_job:
+            self.win.after_cancel(self.zoom_preview_job)
+            self.zoom_preview_job = None
         if self.copy_job:  # don't lose a pending clipboard update
             self.win.after_cancel(self.copy_job)
             self._copy_now()
