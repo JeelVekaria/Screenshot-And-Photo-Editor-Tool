@@ -588,7 +588,7 @@ class ImageEditor:
         win_w = min(max(W + 40, 1040), int(sw * 0.94))
         win_h = min(max(H + 120, 560), int(sh * 0.92))
         self.win.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{max(0, (sh - win_h) // 3)}")
-        self.win.minsize(820, 420)
+        self.win.minsize(420, 420)
 
         self.tool = tk.StringVar(master=self.win, value="pen")
         self.thickness = tk.IntVar(master=self.win, value=4)
@@ -666,6 +666,7 @@ class ImageEditor:
         self.toolbar = bar
         bar.pack(side="top", fill="x")
         content = tk.Frame(win, bg="#202733")
+        self.content = content
         content.pack(side="top", fill="both", expand=True)
 
         button_style = {
@@ -1064,7 +1065,7 @@ class ImageEditor:
             self.status("Borderless + pinned · click image to restore")
         else:
             self._hide_corner_grips()
-            self.toolbar.pack(side="top", fill="x", before=self.canvas)
+            self.toolbar.pack(side="top", fill="x", before=self.content)
             self.status("Normal window restored")
             self.win.update_idletasks()
             self.win.lift()
