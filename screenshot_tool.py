@@ -30,7 +30,6 @@ Run:
 import asyncio
 import ctypes
 import io
-import json
 import math
 import os
 import queue
@@ -54,6 +53,7 @@ from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
 
 # Where F1 screenshots are saved
 SAVE_DIR = r"C:\Users\jeelv\Pictures\Screenshots_ScreenOCR"
+SHOW_STROKE_OVERLAY = False
 
 # Make coordinates match real pixels on scaled (HiDPI) displays
 try:
@@ -174,12 +174,12 @@ def keyboard_filter(msg, data):
 
 
 # ------------------------------ screenshot (F1) -----------------------------
-def save_screenshot(left, top, width, height, preview=False):
+def save_screenshot(left, top, width, height, preview=False, captured_image=None):
     """Capture, save to SAVE_DIR and copy to the clipboard.
     preview=True (F1 only) also shows the Snipping Tool-style popup."""
     try:
         os.makedirs(SAVE_DIR, exist_ok=True)
-        img = grab_image(left, top, width, height)
+        img = captured_image if captured_image is not None else grab_image(left, top, width, height)
         now = datetime.now()
         name = now.strftime("Screenshot_%Y-%m-%d_%H-%M-%S") + f"_{now.microsecond // 1000:03d}.png"
         path = os.path.join(SAVE_DIR, name)
@@ -329,11 +329,11 @@ class PreviewToast:
         thumb.thumbnail(self.THUMB, Image.LANCZOS)
         self.photo = ImageTk.PhotoImage(thumb)
 
-        bg = "#202020"
+        bg = "#14171d"
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.configure(bg="#5a5a5a")  # 1px border colour
+        self.win.configure(bg="#2a303c")  # 1px border colour
         card = tk.Frame(self.win, bg=bg)
         card.pack(padx=1, pady=1)
 
@@ -341,17 +341,20 @@ class PreviewToast:
         header.pack(fill="x", padx=10, pady=(8, 4))
         title = tk.Label(header, text="Screenshot saved", fg="white", bg=bg, font=("Segoe UI", 10, "bold"))
         title.pack(side="left")
-        close = tk.Label(header, text="\u2715", fg="#bbbbbb", bg=bg, font=("Segoe UI", 11), cursor="hand2", padx=6)
+        close = tk.Label(header, text="\u2715", fg="#9aa3b2", bg=bg, font=("Segoe UI", 11), cursor="hand2", padx=6)
         close.pack(side="right")
         close.bind("<Button-1>", lambda e: self.dismiss())
         close.bind("<Enter>", lambda e: close.config(fg="white", bg="#c42b1c"))
-        close.bind("<Leave>", lambda e: close.config(fg="#bbbbbb", bg=bg))
+        close.bind("<Leave>", lambda e: close.config(fg="#9aa3b2", bg=bg))
 
         pic = tk.Label(card, image=self.photo, bg=bg, cursor="hand2")
         pic.pack(padx=10)
+        name_lbl = tk.Label(card, text=os.path.basename(path), fg="#e8eaf0", bg=bg,
+                            font=("Segoe UI", 9), anchor="w")
+        name_lbl.pack(fill="x", padx=12, pady=(6, 0))
         hint = tk.Label(
             card, text="Click to edit  \u2022  drag right to dismiss",
-            fg="#9a9a9a", bg=bg, font=("Segoe UI", 9),
+            fg="#7c8494", bg=bg, font=("Segoe UI", 9),
         )
         hint.pack(pady=(4, 8))
 
@@ -366,7 +369,7 @@ class PreviewToast:
         start_x = right - w
         self.win.geometry(f"{w}x{h}+{start_x}+{self.y}")
 
-        for widget in (self.win, card, header, title, pic, hint):  # everything except the X
+        for widget in (self.win, card, header, title, pic, name_lbl, hint):  # everything except the X
             widget.bind("<ButtonPress-1>", self._press)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._release)
@@ -484,11 +487,11 @@ class ToolTip:
             self.tip = tip = tk.Toplevel(self.widget)
             tip.wm_overrideredirect(True)
             tip.attributes("-topmost", True)
-            tip.configure(bg="#39465a")
+            tip.configure(bg="#2a303c")
             label = tk.Label(
                 tip, text=self.text, justify="left",
-                bg="#202b3b", fg="#f3f6fb",
-                font=("Segoe UI", 9), padx=8, pady=5,
+                bg="#171b23", fg="#e8eaf0",
+                font=("Segoe UI", 9), padx=10, pady=6,
                 bd=1, relief="solid",
             )
             label.pack()
@@ -577,13 +580,14 @@ class ImageEditor:
         self.glass_background_cache = {}
         self.pan_last = None
         self.text_color = "#ffffff"
-        self.text_background_color = "#202733"
+        self.text_background_color = "#0f1218"
         self.text_font_size = 18
         self.text_background_enabled = False
         self.text_edit = None
 
         self.win = tk.Toplevel(root)
         self.win.title("ScreenOCR Editor")
+        self.win.configure(bg="#0f1218")
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
         W, H = self.base.size
         win_w = min(max(W + 40, 1040), int(sw * 0.94))
@@ -596,8 +600,7 @@ class ImageEditor:
         self.status_var = tk.StringVar(master=self.win, value="")
         self._text_bg_var = tk.BooleanVar(master=self.win, value=self.text_background_enabled)
         self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
-        self.settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screen_ocr_settings.json")
-        self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=self._load_overlay_setting())
+        self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=SHOW_STROKE_OVERLAY)
         self._build_ui()
         # Keep the editor backdrop as a fixed, textured frosted-glass image.
         # Native acrylic transparency is intentionally disabled: it made the
@@ -656,37 +659,39 @@ class ImageEditor:
                 self.win.wm_attributes("-transparentcolor", "")
             except Exception:
                 pass
-            self._acrylic_key_color = "#202733"
+            self._acrylic_key_color = "#0f1218"
             self.canvas.configure(bg=self._acrylic_key_color)
             return False
 
     # ------------------------------ UI ------------------------------
     def _build_ui(self):
         win = self.win
-        bar = tk.Frame(win, bg="#151b26", padx=8, pady=7)
+        bar = tk.Frame(win, bg="#11141a", padx=12, pady=9)
         self.toolbar = bar
         bar.pack(side="top", fill="x")
-        content = tk.Frame(win, bg="#202733")
+        content = tk.Frame(win, bg="#0f1218")
         self.content = content
         content.pack(side="top", fill="both", expand=True)
 
         button_style = {
-            "font": ("Segoe UI Symbol", 11),
+            "font": ("Segoe UI Symbol", 12),
             "width": 3, "height": 1, "bd": 0,
             "relief": "flat", "cursor": "hand2",
-            "bg": "#263244", "fg": "#e5edf7",
-            "activebackground": "#3b4b63",
+            "bg": "#1c212b", "fg": "#e8eaf0",
+            "activebackground": "#2a3140",
             "activeforeground": "#ffffff",
             "highlightthickness": 0, "takefocus": True,
         }
 
+        tool_style = dict(button_style, bg="#1c212b")
+
         def separator(parent):
-            tk.Frame(parent, bg="#39465a", width=1, height=28).pack(
-                side="left", padx=7, pady=2
+            tk.Frame(parent, bg="#2a303c", width=1, height=24).pack(
+                side="left", padx=11, pady=4
             )
 
         # Drawing tools: all visible, one click each.
-        tools_frame = tk.Frame(bar, bg="#151b26")
+        tools_frame = tk.Frame(bar, bg="#1c212b", padx=3, pady=3)
         tools_frame.pack(side="left")
         self.tool_buttons = {}
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
@@ -694,10 +699,12 @@ class ImageEditor:
         for key, label, glyph, shortcut in self.TOOLS:
             btn = tk.Button(
                 tools_frame, text=glyph, command=lambda k=key: self.tool.set(k),
-                **button_style
+                **tool_style
             )
             btn.pack(side="left", padx=2)
             self.tool_buttons[key] = btn
+            btn.bind("<Enter>", lambda e, k=key, b=btn: self.tool.get() != k and b.configure(bg="#2a3140"), add="+")
+            btn.bind("<Leave>", lambda e: self._update_tool_buttons(), add="+")
             ToolTip(btn, f"{label}  ·  {shortcut}")
         self.apply_crop_btn = tk.Button(
             tools_frame, text="✓", command=self.apply_crop,
@@ -708,14 +715,14 @@ class ImageEditor:
         separator(bar)
 
         # Color swatches remain individually visible.
-        colors_frame = tk.Frame(bar, bg="#151b26")
+        colors_frame = tk.Frame(bar, bg="#11141a")
         colors_frame.pack(side="left")
         self.color_buttons = {}
         for c in self.COLORS:
             btn = tk.Button(
                 colors_frame, text="", bg=c, activebackground=c,
                 width=2, height=1, bd=2, relief="flat",
-                highlightthickness=1, highlightbackground="#64748b",
+                highlightthickness=1, highlightbackground="#4b5363",
                 cursor="hand2", command=lambda color=c: self.set_color(color)
             )
             btn.pack(side="left", padx=2, pady=3)
@@ -727,14 +734,14 @@ class ImageEditor:
         separator(bar)
 
         # Larger custom slider with a circular thumb and live size tooltip.
-        stroke_frame = tk.Frame(bar, bg="#151b26")
+        stroke_frame = tk.Frame(bar, bg="#11141a")
         stroke_frame.pack(side="left")
         tk.Label(
-            stroke_frame, text="Stroke", bg="#151b26", fg="#aebbd0",
+            stroke_frame, text="Stroke", bg="#11141a", fg="#9aa3b2",
             font=("Segoe UI", 9)
         ).pack(side="left", padx=(0, 5))
         self.thickness_scale = tk.Canvas(
-            stroke_frame, width=190, height=34, bg="#151b26",
+            stroke_frame, width=190, height=34, bg="#11141a",
             highlightthickness=0, cursor="hand2"
         )
         self.thickness_scale.pack(side="left")
@@ -743,7 +750,7 @@ class ImageEditor:
         self.thickness_scale.bind("<Motion>", self._stroke_slider_hover)
         self.stroke_tip = ToolTip(self.thickness_scale, f"Stroke size: {self.thickness.get()} px")
         self.stroke_preview = tk.Canvas(
-            stroke_frame, width=28, height=26, bg="#151b26",
+            stroke_frame, width=28, height=26, bg="#11141a",
             highlightthickness=0
         )
         self.stroke_preview.pack(side="left", padx=(2, 5))
@@ -752,7 +759,7 @@ class ImageEditor:
         # Eraser is a normal one-click tool and shares the Stroke size slider.
 
         # Window mode stays visible; editing/history actions live in the overflow menu.
-        actions = tk.Frame(bar, bg="#151b26")
+        actions = tk.Frame(bar, bg="#11141a")
         actions.pack(side="left")
 
         self.float_btn = tk.Button(
@@ -795,26 +802,26 @@ class ImageEditor:
         self._update_thickness_preview()
 
         self.text_options_panel = tk.Frame(
-            content, bg="#151b26", width=184, padx=12, pady=14
+            content, bg="#11141a", width=208, padx=14, pady=16
         )
         self.text_options_panel.pack_propagate(False)
         tk.Label(
-            self.text_options_panel, text="TEXT OPTIONS", bg="#151b26",
-            fg="#93c5fd", font=("Segoe UI", 9, "bold"), anchor="w"
+            self.text_options_panel, text="Text", bg="#11141a",
+            fg="#8fa8ff", font=("Segoe UI", 9, "bold"), anchor="w"
         ).pack(fill="x", pady=(0, 10))
-        tk.Frame(self.text_options_panel, bg="#39465a", height=1).pack(fill="x", pady=(0, 12))
+        tk.Frame(self.text_options_panel, bg="#2a303c", height=1).pack(fill="x", pady=(0, 12))
 
         tk.Label(
-            self.text_options_panel, text="Font size (px)", bg="#151b26",
-            fg="#aebbd0", font=("Segoe UI", 9), anchor="w"
+            self.text_options_panel, text="Font size (px)", bg="#11141a",
+            fg="#9aa3b2", font=("Segoe UI", 9), anchor="w"
         ).pack(fill="x", pady=(0, 5))
         text_size = tk.Spinbox(
             self.text_options_panel, from_=1, to=500, width=8,
             textvariable=self.text_size_var, command=self._apply_text_size_entry,
-            bg="#263244", fg="#e5edf7", insertbackground="#ffffff",
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
             relief="flat", bd=0, font=("Segoe UI", 10),
-            highlightthickness=1, highlightbackground="#39465a",
-            highlightcolor="#4da3ff"
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff"
         )
         text_size.pack(fill="x", pady=(0, 14))
         text_size.bind("<Return>", self._apply_text_size_entry)
@@ -822,19 +829,19 @@ class ImageEditor:
 
         def add_text_color_control(label, color, command):
             tk.Label(
-                self.text_options_panel, text=label, bg="#151b26",
-                fg="#aebbd0", font=("Segoe UI", 9), anchor="w"
+                self.text_options_panel, text=label, bg="#11141a",
+                fg="#9aa3b2", font=("Segoe UI", 9), anchor="w"
             ).pack(fill="x", pady=(0, 5))
-            row = tk.Frame(self.text_options_panel, bg="#151b26")
+            row = tk.Frame(self.text_options_panel, bg="#11141a")
             row.pack(fill="x", pady=(0, 14))
             swatch = tk.Label(
                 row, bg=color, width=3, height=1,
-                highlightthickness=1, highlightbackground="#64748b"
+                highlightthickness=1, highlightbackground="#4b5363"
             )
             swatch.pack(side="left", padx=(0, 8))
             tk.Button(
                 row, text="Choose…", command=command,
-                bg="#263244", fg="#e5edf7", activebackground="#3b4b63",
+                bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
                 activeforeground="#ffffff", relief="flat", bd=0,
                 padx=8, pady=4, cursor="hand2"
             ).pack(side="left", fill="x", expand=True)
@@ -846,8 +853,8 @@ class ImageEditor:
         tk.Checkbutton(
             self.text_options_panel, text="Background fill",
             variable=self._text_bg_var, command=self._update_live_text,
-            bg="#151b26", fg="#e5edf7", activebackground="#151b26",
-            activeforeground="#ffffff", selectcolor="#263244",
+            bg="#11141a", fg="#e8eaf0", activebackground="#11141a",
+            activeforeground="#ffffff", selectcolor="#1c212b",
             font=("Segoe UI", 9), anchor="w", padx=0
         ).pack(fill="x", pady=(0, 12))
         self.text_background_swatch = add_text_color_control(
@@ -859,7 +866,7 @@ class ImageEditor:
         # window so DWM's acrylic material can show through behind the canvas.
         # The screenshot and annotations remain normal opaque canvas items.
         self.canvas = tk.Canvas(
-            content, bg=getattr(self, "_acrylic_key_color", "#202733"),
+            content, bg=getattr(self, "_acrylic_key_color", "#0f1218"),
             highlightthickness=0, cursor="crosshair"
         )
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -901,22 +908,7 @@ class ImageEditor:
         win.bind("<Right>", lambda e: self.rotate(True))
         win.protocol("WM_DELETE_WINDOW", self.close)
 
-    def _load_overlay_setting(self):
-        try:
-            with open(self.settings_path, "r", encoding="utf-8") as f:
-                return bool(json.load(f).get("show_stroke_overlay", True))
-        except (OSError, ValueError, TypeError):
-            return True
-
-    def _save_overlay_setting(self):
-        try:
-            with open(self.settings_path, "w", encoding="utf-8") as f:
-                json.dump({"show_stroke_overlay": bool(self.show_stroke_overlay.get())}, f, indent=2)
-        except OSError as exc:
-            print(f"Could not save ScreenOCR settings: {exc!r}")
-
     def _toggle_stroke_overlay(self):
-        self._save_overlay_setting()
         self._draw_stroke_overlay()
 
     def _draw_stroke_overlay(self):
@@ -983,9 +975,9 @@ class ImageEditor:
         for key, btn in self.tool_buttons.items():
             active = self.tool.get() == key
             btn.configure(
-                bg="#2563eb" if active else "#263244",
-                fg="#ffffff" if active else "#e5edf7",
-                activebackground="#1d4ed8" if active else "#3b4b63",
+                bg="#4f7cff" if active else "#1c212b",
+                fg="#ffffff" if active else "#e8eaf0",
+                activebackground="#3d63d6" if active else "#2a3140",
                 relief="flat"
             )
 
@@ -995,8 +987,8 @@ class ImageEditor:
             btn.configure(
                 relief="solid" if selected else "flat",
                 bd=2 if selected else 1,
-                highlightbackground="#ffffff" if selected else "#64748b",
-                highlightcolor="#ffffff" if selected else "#64748b"
+                highlightbackground="#ffffff" if selected else "#4b5363",
+                highlightcolor="#ffffff" if selected else "#4b5363"
             )
 
     def _update_thickness_preview(self):
@@ -1021,12 +1013,12 @@ class ImageEditor:
         c = self.thickness_scale
         c.delete("all")
         x0, x1, y = 12, 178, 17
-        c.create_line(x0, y, x1, y, fill="#39465a", width=6, capstyle="round")
+        c.create_line(x0, y, x1, y, fill="#2a303c", width=6, capstyle="round")
         ratio = (self.thickness.get() - 1) / 39
         knob_x = x0 + ratio * (x1 - x0)
-        c.create_line(x0, y, knob_x, y, fill="#3b82f6", width=6, capstyle="round")
+        c.create_line(x0, y, knob_x, y, fill="#4f7cff", width=6, capstyle="round")
         c.create_oval(knob_x - 9, y - 9, knob_x + 9, y + 9,
-                      fill="#dbeafe", outline="#60a5fa", width=2)
+                      fill="#ffffff", outline="#8fa8ff", width=2)
 
     def set_stroke_size(self, size):
         """Set stroke thickness directly from the 1-9 keyboard shortcuts."""
@@ -1056,7 +1048,7 @@ class ImageEditor:
         self.win.overrideredirect(self.borderless_mode)
         self.win.attributes("-topmost", self.borderless_mode)
         self.float_btn.configure(
-            bg="#2563eb" if self.borderless_mode else "#263244",
+            bg="#4f7cff" if self.borderless_mode else "#1c212b",
             fg="#ffffff"
         )
         if self.borderless_mode:
@@ -1077,7 +1069,7 @@ class ImageEditor:
     def _show_corner_grips(self):
         self._hide_corner_grips()
         for corner in ("nw", "ne", "sw", "se"):
-            grip = tk.Frame(self.win, bg="#64748b", width=15, height=15, cursor="fleur")
+            grip = tk.Frame(self.win, bg="#4b5363", width=15, height=15, cursor="fleur")
             grip.place(
                 x=0 if "w" in corner else 1.0, y=0 if "n" in corner else 1.0,
                 anchor=corner, width=15, height=15, relx=0 if "w" in corner else 1,
@@ -1372,8 +1364,8 @@ class ImageEditor:
         """Create a subtle, frosted Liquid-Glass-inspired canvas backdrop."""
         width, height = max(1, width), max(1, height)
         # Deep blue-grey base with a restrained vertical light gradient.
-        top = (29, 39, 55)
-        bottom = (15, 22, 34)
+        top = (24, 28, 37)
+        bottom = (13, 15, 20)
         gradient = Image.new("RGB", (1, height))
         gradient_px = gradient.load()
         denom = max(1, height - 1)
@@ -1568,41 +1560,41 @@ class ImageEditor:
         help_win.transient(self.win)
         help_win.geometry("700x760")
         help_win.minsize(560, 480)
-        help_win.configure(bg="#202733")
+        help_win.configure(bg="#0f1218")
 
         heading = tk.Label(
             help_win, text="Editor shortcuts & tool guide",
-            bg="#202733", fg="#f1f5f9",
+            bg="#0f1218", fg="#f2f4f8",
             font=("Segoe UI", 15, "bold"), anchor="w"
         )
         heading.pack(fill="x", padx=18, pady=(16, 10))
 
-        body = tk.Frame(help_win, bg="#202733")
+        body = tk.Frame(help_win, bg="#0f1218")
         body.pack(fill="both", expand=True, padx=18, pady=(0, 12))
 
         scrollbar = tk.Scrollbar(body)
         scrollbar.pack(side="right", fill="y")
         guide = tk.Text(
             body, wrap="word", yscrollcommand=scrollbar.set,
-            bg="#151b26", fg="#e5edf7", insertbackground="#ffffff",
+            bg="#11141a", fg="#e8eaf0", insertbackground="#ffffff",
             relief="flat", padx=14, pady=12,
             font=("Segoe UI", 10), spacing1=2, spacing3=5,
-            selectbackground="#365b8c", state="normal"
+            selectbackground="#2f4a99", state="normal"
         )
         guide.pack(side="left", fill="both", expand=True)
         scrollbar.configure(command=guide.yview)
 
         guide.tag_configure("section", font=("Segoe UI", 11, "bold"),
-                            foreground="#93c5fd", spacing1=14, spacing3=8,
+                            foreground="#8fa8ff", spacing1=14, spacing3=8,
                             lmargin1=2, lmargin2=2)
         guide.tag_configure("shortcut", font=("Segoe UI", 10, "bold"),
-                            foreground="#fbbf24", spacing1=5)
+                            foreground="#e6c06a", spacing1=5)
         guide.tag_configure("description", font=("Segoe UI", 10),
-                            foreground="#d7e0ec", lmargin1=14,
+                            foreground="#c9ced8", lmargin1=14,
                             lmargin2=14, spacing1=1, spacing3=7)
 
         sections = [
-            ("TOOLS", [
+            ("Tools", [
                 ("Pen (P)", "Draw freehand using the selected color and stroke size."),
                 ("Highlighter (H)", "Draw translucent, thicker strokes. Its width is four times the selected stroke size."),
                 ("Line (L)", "Click and drag to draw a straight line."),
@@ -1614,19 +1606,19 @@ class ImageEditor:
                 ("Shift + E", "Remove the entire line, highlight, shape, or text annotation touched by the eraser cursor. If the cursor overlaps multiple annotations, all touched annotations are removed."),
                 ("Crop (X)", "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to close the editor and copy the image."),
             ]),
-            ("DRAWING & APPEARANCE", [
+            ("Drawing and appearance", [
                 ("Colors", "Click a visible color swatch to use it. Use ＋ to choose any custom color."),
                 ("Stroke slider", "Drag or click the Stroke slider to set brush/eraser thickness from 1 to 40 pixels."),
                 ("Number keys 1–9", "Set the stroke/eraser size directly to the number pressed."),
                 ("Shift + mouse wheel", "With an active text box, increase or decrease its font size (1–500 px). Otherwise, change the brush/eraser stroke size."),
                 ("Text settings (▾)", "Set an exact text font size, choose text color, toggle the background behind text, and choose its background color. New text defaults to 18 px."),
             ]),
-            ("VIEW & NAVIGATION", [
+            ("View and navigation", [
                 ("Ctrl + mouse wheel", "Zoom in or out of the screenshot."),
                 ("Middle mouse drag", "Pan the screenshot around the editor. Up to 90% may move beyond the visible canvas, while at least 10% remains visible in each direction."),
                 ("Borderless / pin button (⬈)", "Toggle the borderless, always-on-top view. Use the corner grips to move the window; hold Shift while dragging a corner grip to resize it."),
             ]),
-            ("EDITING & FILE ACTIONS", [
+            ("Editing and files", [
                 ("Ctrl + Z", "Undo the last edit."),
                 ("Ctrl + Y", "Redo the last undone edit."),
                 ("Ctrl + S", "Save the screenshot."),
@@ -1644,11 +1636,11 @@ class ImageEditor:
                 guide.insert("end", description + "\n", "description")
 
         guide.configure(state="disabled")
-        footer = tk.Frame(help_win, bg="#202733")
+        footer = tk.Frame(help_win, bg="#0f1218")
         footer.pack(fill="x", padx=18, pady=(0, 16))
         tk.Button(
             footer, text="Close", command=help_win.destroy,
-            bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8",
+            bg="#4f7cff", fg="#ffffff", activebackground="#3d63d6",
             activeforeground="#ffffff", relief="flat", bd=0,
             padx=18, pady=7, cursor="hand2"
         ).pack(side="right")
@@ -1811,7 +1803,7 @@ class ImageEditor:
                                       self.text_background_color if self._text_bg_var.get() else None)
         w, h = layer.width * self.scale, layer.height * self.scale
         edit["bounds"] = (x - 3, y - 3, x + w + 3, y + h + 3)
-        edit["border_id"] = self.canvas.create_rectangle(*edit["bounds"], outline="#4da3ff", width=1,
+        edit["border_id"] = self.canvas.create_rectangle(*edit["bounds"], outline="#4f7cff", width=1,
                                                          tags=("text_selection",))
         ix, iy = x + w + 5, y - 5
         edit["move_icon_id"] = self.canvas.create_text(ix, iy, text="✥", fill="white",
@@ -2315,6 +2307,8 @@ class Selector:
         self.start = None
         self.mode = None
         self.origin = (0, 0)
+        self.capture = None
+        self.capture_photo = None
 
     @property
     def active(self):
@@ -2325,6 +2319,10 @@ class Selector:
             return
         with mss.mss() as sct:
             m = sct.monitors[0]  # all monitors combined
+            self.capture = None
+            if mode == "shot":
+                shot = sct.grab(m)
+                self.capture = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         self.origin = (m["left"], m["top"])
         self.start = start
         self.mode = mode
@@ -2333,30 +2331,42 @@ class Selector:
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         try:
-            self.win.attributes("-alpha", 0.25)
+            self.win.attributes("-alpha", 1.0 if mode == "shot" else 0.25)
         except tk.TclError:
             pass
         self.win.configure(bg="black")
         self.win.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
         self.canvas = tk.Canvas(self.win, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        if mode == "shot":
+            dimmed_capture = Image.blend(
+                self.capture, Image.new("RGB", self.capture.size, "black"), 0.25
+            )
+            self.capture_photo = ImageTk.PhotoImage(dimmed_capture, master=self.win)
+            self.canvas.create_image(
+                0, 0, image=self.capture_photo, anchor="nw", tags=("captured_screen",)
+            )
         self.win.update_idletasks()
-        self._make_click_through()
+        self._make_click_through(passthrough=mode != "shot")
 
         color = "#00ff88" if mode == "ocr" else "#4da6ff"  # green = text, blue = screenshot
         sx, sy = self._to_canvas(*start)
         self.rect = self.canvas.create_rectangle(sx, sy, sx, sy, outline=color, width=2)
         self._tick()
 
-    def _make_click_through(self):
-        """Don't steal focus or mouse input from the app underneath."""
+    def _make_click_through(self, passthrough=True):
+        """Configure the overlay to optionally pass mouse input to the app below."""
         try:
             user32 = ctypes.windll.user32
             hwnd = user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
             GWL_EXSTYLE = -20
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
-            style |= 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
+            # LAYERED | TOOLWINDOW | NOACTIVATE; TRANSPARENT makes mouse input pass through.
+            style |= 0x00080000 | 0x00000080 | 0x08000000
+            if passthrough:
+                style |= 0x00000020
+            else:
+                style &= ~0x00000020
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
         except Exception:
             pass
@@ -2384,8 +2394,13 @@ class Selector:
         if mode == "ocr":
             action = ocr_region
         else:
+            captured_image = self.capture.crop((
+                left - self.origin[0], top - self.origin[1],
+                left - self.origin[0] + width, top - self.origin[1] + height
+            ))
+
             def action(l, t, w, h):
-                save_screenshot(l, t, w, h, preview=True)
+                save_screenshot(l, t, w, h, preview=True, captured_image=captured_image)
         self.close()
         if width > 5 and height > 5:
             if mode == "shot":
@@ -2397,6 +2412,8 @@ class Selector:
         if self.win:
             self.win.destroy()
         self.win = self.canvas = self.rect = self.start = self.mode = None
+        self.capture = None
+        self.capture_photo = None
 
 
 # ------------------------------- tray icon ----------------------------------
@@ -2404,7 +2421,7 @@ def make_icon_image(active):
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    bg = (0, 150, 90, 255) if active else (120, 120, 120, 255)
+    bg = (79, 124, 255, 255) if active else (84, 90, 104, 255)
     d.rounded_rectangle((2, 2, 61, 61), radius=12, fill=bg)
     d.rectangle((14, 16, 50, 48), outline="white", width=4)
     for x, y in ((14, 16), (50, 16), (14, 48), (50, 48)):
