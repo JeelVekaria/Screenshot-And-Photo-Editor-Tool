@@ -602,66 +602,10 @@ class ImageEditor:
         self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
         self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=SHOW_STROKE_OVERLAY)
         self._build_ui()
-        # Keep the editor backdrop as a fixed, textured frosted-glass image.
-        # Native acrylic transparency is intentionally disabled: it made the
-        # canvas background depend on the desktop behind the window.
-        self.acrylic_enabled = False
+        # Use a fixed, textured backdrop instead of platform-dependent acrylic.
         self.tool.trace_add("write", lambda *_: self._tool_changed())
         self.win.lift()
         self.win.focus_force()
-
-    def _enable_canvas_acrylic(self):
-        """Use the Windows acrylic blur material behind the canvas area."""
-        if sys.platform != "win32":
-            return False
-
-        # A unique color key makes only the empty canvas background transparent.
-        # Image pixels are rendered as canvas items and remain fully opaque.
-        key = "#13F7D2"
-        try:
-            self._acrylic_key_color = key
-            self.canvas.configure(bg=key)
-            self.win.configure(bg=key)
-            self.win.wm_attributes("-transparentcolor", key)
-            self.win.update_idletasks()
-
-            class ACCENT_POLICY(ctypes.Structure):
-                _fields_ = [
-                    ("AccentState", ctypes.c_int),
-                    ("AccentFlags", ctypes.c_int),
-                    ("GradientColor", ctypes.c_uint),
-                    ("AnimationId", ctypes.c_int),
-                ]
-
-            class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
-                _fields_ = [
-                    ("Attribute", ctypes.c_int),
-                    ("Data", ctypes.POINTER(ACCENT_POLICY)),
-                    ("SizeOfData", ctypes.c_size_t),
-                ]
-
-            # ACCENT_ENABLE_ACRYLICBLURBEHIND = 4. Color is AABBGGRR.
-            policy = ACCENT_POLICY(4, 2, 0xCC33271D, 0)
-            data = WINDOWCOMPOSITIONATTRIBDATA(
-                19, ctypes.pointer(policy), ctypes.sizeof(policy)
-            )
-            hwnd = self.win.winfo_id()
-            user32 = ctypes.windll.user32
-            set_attr = user32.SetWindowCompositionAttribute
-            set_attr.argtypes = [ctypes.c_void_p, ctypes.POINTER(WINDOWCOMPOSITIONATTRIBDATA)]
-            set_attr.restype = ctypes.c_int
-            if not set_attr(hwnd, ctypes.byref(data)):
-                raise OSError("Windows acrylic composition could not be enabled")
-            return True
-        except Exception:
-            # Restore the ordinary canvas background if acrylic is unavailable.
-            try:
-                self.win.wm_attributes("-transparentcolor", "")
-            except Exception:
-                pass
-            self._acrylic_key_color = "#0f1218"
-            self.canvas.configure(bg=self._acrylic_key_color)
-            return False
 
     # ------------------------------ UI ------------------------------
     def _build_ui(self):
@@ -862,12 +806,8 @@ class ImageEditor:
             self._choose_text_background
         )
 
-        # On Windows, this color becomes a transparent hole in the top-level
-        # window so DWM's acrylic material can show through behind the canvas.
-        # The screenshot and annotations remain normal opaque canvas items.
         self.canvas = tk.Canvas(
-            content, bg=getattr(self, "_acrylic_key_color", "#0f1218"),
-            highlightthickness=0, cursor="crosshair"
+            content, bg="#0f1218", highlightthickness=0, cursor="crosshair"
         )
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<ButtonPress-1>", self.on_press)
@@ -1038,10 +978,6 @@ class ImageEditor:
         ratio = max(0.0, min(1.0, (event.x - 12) / 166))
         size = max(1, min(40, int(round(1 + ratio * 39))))
         self.stroke_tip.set_text(f"Stroke size: {size} px")
-
-    def _select_eraser(self):
-        self.tool.set("eraser")
-
 
     def toggle_borderless(self):
         self.borderless_mode = not self.borderless_mode
@@ -1279,7 +1215,7 @@ class ImageEditor:
         self._apply_color(c)
 
     def choose_color(self):
-        rgb, hex_color = colorchooser.askcolor(color=self.color, parent=self.win)
+        _, hex_color = colorchooser.askcolor(color=self.color, parent=self.win)
         if hex_color:
             self.set_color(hex_color)
 
@@ -1333,22 +1269,16 @@ class ImageEditor:
             )
         self.photo = ImageTk.PhotoImage(disp)
         self.canvas.delete("all")
-        if not self.acrylic_enabled:
-            # Fallback for platforms/Windows builds without acrylic support.
-            cache_key = (cw, ch)
-            background_photo = self.glass_background_cache.get(cache_key)
-            if background_photo is None:
-                glass_bg = self._make_glass_background(cw, ch)
-                background_photo = ImageTk.PhotoImage(glass_bg)
-                self.glass_background_cache = {cache_key: background_photo}
-            self.canvas_bg_photo = background_photo
-            self.canvas.create_image(
-                0, 0, image=self.canvas_bg_photo, anchor="nw", tags="canvas_background"
-            )
-        else:
-            # Leave the canvas background transparent so Windows DWM acrylic
-            # blurs/tints the actual desktop windows behind this canvas.
-            self.canvas_bg_photo = None
+        cache_key = (cw, ch)
+        background_photo = self.glass_background_cache.get(cache_key)
+        if background_photo is None:
+            glass_bg = self._make_glass_background(cw, ch)
+            background_photo = ImageTk.PhotoImage(glass_bg)
+            self.glass_background_cache = {cache_key: background_photo}
+        self.canvas_bg_photo = background_photo
+        self.canvas.create_image(
+            0, 0, image=self.canvas_bg_photo, anchor="nw", tags="canvas_background"
+        )
         self.canvas.create_image(image_x, image_y, image=self.photo, anchor="nw")
         self.photo_bounds = (
             image_x, image_y, image_x + disp.width, image_y + disp.height
@@ -1696,26 +1626,22 @@ class ImageEditor:
         return ImageFont.load_default()
 
     def _make_text_layer(self, value, font_size, color, background_color=None):
-        """Create a stable-origin text raster shared by preview and final rendering."""
+        """Render text on fixed font-metric baselines for preview and final output."""
         font = self._get_text_font(font_size)
         probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-        spacing = max(2, int(font_size) // 5)
-        # Use the same top-left anchor for every edit state. In particular, do not
-        # offset the layer by each changing string's glyph bbox: that caused jumps.
+        line_box = probe.textbbox((0, 0), "hp", font=font, anchor="ls")
+        baseline_offset = -line_box[1]
+        line_height = max(1, line_box[3] - line_box[1])
         lines = (value or " ").split("\n")
         pad_x = max(4, int(font_size) // 4) if background_color else 0
         pad_top = 3 if background_color else 0
         pad_bottom = 1 if background_color else 0
-        # A fixed left safety margin accommodates glyphs with negative side bearings
-        # (for example italic/j) without changing the text's origin as it is typed.
         margin = max(2, int(font_size) // 3)
-        sample_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
-        line_height = max(1, sample_box[3] - sample_box[1]) + spacing
-        boxes = [probe.textbbox((0, 0), line or " ", font=font, anchor="lt") for line in lines]
+        boxes = [probe.textbbox((0, 0), line or " ", font=font, anchor="ls") for line in lines]
         width = max(1, max(box[2] for box in boxes) + margin + pad_x * 2 + 3)
         height_padding = 0 if background_color else 3
         height = max(
-            1, len(lines) * line_height - spacing + pad_top + pad_bottom + height_padding
+            1, len(lines) * line_height + pad_top + pad_bottom + height_padding
         )
         layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
@@ -1727,8 +1653,8 @@ class ImageEditor:
                 fill=background_color
             )
         for index, line in enumerate(lines):
-            draw.text((pad_x + margin, pad_top + index * line_height), line, fill=color,
-                      font=font, anchor="lt")
+            baseline = pad_top + baseline_offset + index * line_height
+            draw.text((pad_x + margin, baseline), line, fill=color, font=font, anchor="ls")
         return layer
 
     def _start_live_text(self, position, canvas_x, canvas_y):
@@ -1765,25 +1691,25 @@ class ImageEditor:
         font = self._get_text_font(self.text_font_size)
         before = edit["value"][:edit["cursor"]]
         lines = before.split("\n")
-        spacing = max(2, int(self.text_font_size) // 5)
         probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
         line_index = len(lines) - 1
         prefix = lines[-1]
-        prefix_box = probe.textbbox((0, 0), prefix, font=font, anchor="lt")
-        font_box = probe.textbbox((0, 0), "Ag", font=font, anchor="lt")
-        line_height = max(1, font_box[3] - font_box[1]) + spacing
+        prefix_box = probe.textbbox((0, 0), prefix, font=font, anchor="ls")
+        line_box = probe.textbbox((0, 0), "hp", font=font, anchor="ls")
+        line_height = max(1, line_box[3] - line_box[1])
         margin = max(2, int(self.text_font_size) // 3)
         has_background = self._text_bg_var.get()
         pad_x = max(4, int(self.text_font_size) // 4) if has_background else 0
         pad_top = 3 if has_background else 0
         caret_x = x + ((pad_x + margin + prefix_box[2]) * self.scale)
-        caret_y = y + ((pad_top + line_index * line_height) * self.scale)
+        caret_top = y + (pad_top + line_index * line_height) * self.scale
+        caret_bottom = caret_top + line_height * self.scale
         if edit["caret_id"] is not None:
             self.canvas.delete(edit["caret_id"])
         edit["caret_id"] = None
         if not edit.get("floating"):
             edit["caret_id"] = self.canvas.create_line(
-                caret_x, caret_y, caret_x, caret_y + max(1, (font_box[3] - font_box[1]) * self.scale),
+                caret_x, caret_top, caret_x, caret_bottom,
                 fill=self.text_color, width=1, tags=("live_text_caret",)
             )
         self._draw_text_selection()
@@ -1874,14 +1800,6 @@ class ImageEditor:
             self.text_background_color if self._text_bg_var.get() else None
         )
         self.after_change()
-        self.canvas.focus_set()
-
-    def _cancel_live_text(self):
-        if self.text_edit is None:
-            return
-        self.canvas.delete("live_text")
-        self.canvas.delete("live_text_caret")
-        self.text_edit = None
         self.canvas.focus_set()
 
     def _render_text(self, value, position, font_size, color, background_color=None):
@@ -2117,7 +2035,7 @@ class ImageEditor:
         W, H = self.base.size
         transformed = []
         for item in self.annotations:
-            l, t, r, b = item["box"]
+            l, t = item["box"][:2]
             full = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             full.alpha_composite(item["layer"], (l, t))
             full = full.transpose(method)
