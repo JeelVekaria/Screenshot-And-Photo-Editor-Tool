@@ -794,9 +794,23 @@ class ImageEditor:
         self.text_color_swatch = add_text_color_control(
             "Text color", self.text_color, self._choose_text_color
         )
+        text_color_presets = tk.Frame(self.text_options_panel, bg="#11141a")
+        text_color_presets.pack(fill="x", pady=(0, 14))
+        for label, color, foreground, padding in (
+            ("White", "#ffffff", "#11141a", (0, 6)),
+            ("Black", "#000000", "#ffffff", 0),
+        ):
+            tk.Button(
+                text_color_presets, text=label,
+                command=lambda value=color: self._set_text_color(value),
+                bg=color, fg=foreground, activebackground=color,
+                activeforeground=foreground, relief="flat", bd=0,
+                padx=8, pady=5, cursor="hand2",
+                highlightthickness=1, highlightbackground="#4b5363"
+            ).pack(side="left", fill="x", expand=True, padx=padding)
         tk.Checkbutton(
             self.text_options_panel, text="Background fill",
-            variable=self._text_bg_var, command=self._update_live_text,
+            variable=self._text_bg_var, command=self._toggle_text_background,
             bg="#11141a", fg="#e8eaf0", activebackground="#11141a",
             activeforeground="#ffffff", selectcolor="#1c212b",
             font=("Segoe UI", 9), anchor="w", padx=0
@@ -805,6 +819,23 @@ class ImageEditor:
             "Background color", self.text_background_color,
             self._choose_text_background
         )
+        background_color_presets = tk.Frame(self.text_options_panel, bg="#11141a")
+        background_color_presets.pack(fill="x", pady=(0, 14))
+        self.text_background_preset_buttons = []
+        for label, color, foreground, padding in (
+            ("White", "#ffffff", "#11141a", (0, 6)),
+            ("Black", "#000000", "#ffffff", 0),
+        ):
+            button = tk.Button(
+                background_color_presets, text=label,
+                command=lambda value=color: self._set_text_background_color(value),
+                bg=color, fg=foreground, activebackground=color,
+                activeforeground=foreground, relief="flat", bd=0,
+                padx=8, pady=5, cursor="hand2", state=tk.DISABLED,
+                highlightthickness=1, highlightbackground="#4b5363"
+            )
+            button.pack(side="left", fill="x", expand=True, padx=padding)
+            self.text_background_preset_buttons.append(button)
 
         self.canvas = tk.Canvas(
             content, bg="#0f1218", highlightthickness=0, cursor="crosshair"
@@ -1195,9 +1226,10 @@ class ImageEditor:
         self._update_tool_buttons()
         if self.tool.get() == "text":
             if not self.text_options_panel.winfo_manager():
-                self.text_options_panel.pack(side="left", fill="y", before=self.canvas)
+                self.text_options_panel.place(x=0, y=0, relheight=1)
+                self.text_options_panel.lift()
         else:
-            self.text_options_panel.pack_forget()
+            self.text_options_panel.place_forget()
         if not self.color_touched:  # yellow for the highlighter, red otherwise
             self._apply_color(self.HIGHLIGHT_COLOR if self.tool.get() == "highlighter" else self.DEFAULT_COLOR)
         if hasattr(self, "canvas"):
@@ -1549,6 +1581,9 @@ class ImageEditor:
                 ("Borderless / pin button (⬈)", "Toggle the borderless, always-on-top view. Use the corner grips to move the window; hold Shift while dragging a corner grip to resize it."),
             ]),
             ("Editing and files", [
+                ("Text selection", "While editing text, use Shift + Left/Right/Up/Down, Ctrl + Shift + Left/Right, Shift + Home/End, or Ctrl + A. Text selection is keyboard-only."),
+                ("Ctrl + C / X / V", "Copy, cut, or paste selected text while editing. Outside text editing, C copies the screenshot."),
+                ("Ctrl + Backspace / Delete", "Delete the previous or next word while editing text."),
                 ("Ctrl + Z", "Undo the last edit."),
                 ("Ctrl + Y", "Redo the last undone edit."),
                 ("Ctrl + S", "Save the screenshot."),
@@ -1602,19 +1637,31 @@ class ImageEditor:
         self.text_size_var.set(str(self.text_font_size))
         return "break"
 
+    def _set_text_color(self, color):
+        self.text_color = color
+        self.text_color_swatch.configure(bg=color)
+        self._update_live_text()
+
+    def _toggle_text_background(self):
+        state = tk.NORMAL if self._text_bg_var.get() else tk.DISABLED
+        for button in self.text_background_preset_buttons:
+            button.configure(state=state)
+        self._update_live_text()
+
     def _choose_text_color(self):
         chosen = colorchooser.askcolor(color=self.text_color, parent=self.win)[1]
         if chosen:
-            self.text_color = chosen
-            self.text_color_swatch.configure(bg=chosen)
-            self._update_live_text()
+            self._set_text_color(chosen)
+
+    def _set_text_background_color(self, color):
+        self.text_background_color = color
+        self.text_background_swatch.configure(bg=color)
+        self._update_live_text()
 
     def _choose_text_background(self):
         chosen = colorchooser.askcolor(color=self.text_background_color, parent=self.win)[1]
         if chosen:
-            self.text_background_color = chosen
-            self.text_background_swatch.configure(bg=chosen)
-            self._update_live_text()
+            self._set_text_background_color(chosen)
 
     def _get_text_font(self, font_size):
         from PIL import ImageFont
@@ -1625,7 +1672,7 @@ class ImageEditor:
                 pass
         return ImageFont.load_default()
 
-    def _make_text_layer(self, value, font_size, color, background_color=None):
+    def _make_text_layer(self, value, font_size, color, background_color=None, selection=None):
         """Render text on fixed font-metric baselines for preview and final output."""
         font = self._get_text_font(font_size)
         probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
@@ -1652,6 +1699,33 @@ class ImageEditor:
                 (max(0, text_left - 2), 0, min(width - 1, text_right + 2), height - 1),
                 fill=background_color
             )
+        if selection is not None:
+            selection_start, selection_end = selection
+            space_width = max(1, math.ceil(font.getlength(" ")))
+            line_offset = 0
+            for index, line in enumerate(lines):
+                line_end = line_offset + len(line)
+                selected_start = max(selection_start, line_offset)
+                selected_end = min(selection_end, line_end)
+                includes_newline = (
+                    index < len(lines) - 1
+                    and selection_start <= line_end < selection_end
+                )
+                if selected_start < selected_end or includes_newline:
+                    local_start = max(0, selected_start - line_offset)
+                    local_end = max(0, selected_end - line_offset)
+                    x_start = pad_x + margin + font.getlength(line[:local_start])
+                    x_end = pad_x + margin + font.getlength(line[:local_end])
+                    if includes_newline:
+                        x_end = max(x_end, x_start + space_width)
+                    left = math.floor(x_start)
+                    right = max(left, math.ceil(x_end) - 1)
+                    top = pad_top + index * line_height
+                    draw.rectangle(
+                        (left, top, right, top + line_height - 1),
+                        fill="#365fbc"
+                    )
+                line_offset = line_end + 1
         for index, line in enumerate(lines):
             baseline = pad_top + baseline_offset + index * line_height
             draw.text((pad_x + margin, baseline), line, fill=color, font=font, anchor="ls")
@@ -1661,7 +1735,8 @@ class ImageEditor:
         self.text_edit = {
             "position": position, "value": "", "canvas_x": canvas_x,
             "canvas_y": canvas_y, "text_id": None, "preview_photo": None,
-            "caret_id": None, "cursor": 0, "floating": False, "moving": False,
+            "caret_id": None, "cursor": 0, "selection_anchor": None,
+            "preferred_column": None, "floating": False, "moving": False,
             "border_id": None, "move_icon_id": None, "move_offset": (0, 0),
         }
         self.canvas.focus_set()
@@ -1671,9 +1746,11 @@ class ImageEditor:
         if self.text_edit is None:
             return
         edit = self.text_edit
+        selection = self._text_selection_range(edit)
         layer = self._make_text_layer(
             edit["value"], self.text_font_size, self.text_color,
-            self.text_background_color if self._text_bg_var.get() else None
+            self.text_background_color if self._text_bg_var.get() else None,
+            selection=selection
         )
         if self.scale != 1.0:
             preview = layer.resize((max(1, round(layer.width * self.scale)),
@@ -1694,14 +1771,14 @@ class ImageEditor:
         probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
         line_index = len(lines) - 1
         prefix = lines[-1]
-        prefix_box = probe.textbbox((0, 0), prefix, font=font, anchor="ls")
+        prefix_width = font.getlength(prefix)
         line_box = probe.textbbox((0, 0), "hp", font=font, anchor="ls")
         line_height = max(1, line_box[3] - line_box[1])
         margin = max(2, int(self.text_font_size) // 3)
         has_background = self._text_bg_var.get()
         pad_x = max(4, int(self.text_font_size) // 4) if has_background else 0
         pad_top = 3 if has_background else 0
-        caret_x = x + ((pad_x + margin + prefix_box[2]) * self.scale)
+        caret_x = x + ((pad_x + margin + prefix_width) * self.scale)
         caret_top = y + (pad_top + line_index * line_height) * self.scale
         caret_bottom = caret_top + line_height * self.scale
         if edit["caret_id"] is not None:
@@ -1738,47 +1815,188 @@ class ImageEditor:
         self.canvas.tag_raise("text_selection")
         self.canvas.tag_raise("text_move_icon")
 
+    @staticmethod
+    def _text_selection_range(edit):
+        anchor = edit.get("selection_anchor")
+        cursor = edit["cursor"]
+        if anchor is None or anchor == cursor:
+            return None
+        return min(anchor, cursor), max(anchor, cursor)
+
+    @staticmethod
+    def _text_word_boundary(value, cursor, direction):
+        if direction < 0:
+            while cursor > 0 and value[cursor - 1].isspace():
+                cursor -= 1
+            while cursor > 0 and not value[cursor - 1].isspace():
+                cursor -= 1
+        else:
+            while cursor < len(value) and not value[cursor].isspace():
+                cursor += 1
+            while cursor < len(value) and value[cursor].isspace():
+                cursor += 1
+        return cursor
+
+    @staticmethod
+    def _text_vertical_cursor(value, cursor, direction, preferred_column=None):
+        line_start = value.rfind("\n", 0, cursor) + 1
+        line_end = value.find("\n", cursor)
+        if line_end < 0:
+            line_end = len(value)
+        column = preferred_column if preferred_column is not None else cursor - line_start
+
+        if direction < 0:
+            if line_start == 0:
+                return cursor, column
+            previous_end = line_start - 1
+            previous_start = value.rfind("\n", 0, previous_end) + 1
+            return min(previous_start + column, previous_end), column
+
+        if line_end == len(value):
+            return cursor, column
+        next_start = line_end + 1
+        next_end = value.find("\n", next_start)
+        if next_end < 0:
+            next_end = len(value)
+        return min(next_start + column, next_end), column
+
+    @staticmethod
+    def _move_text_cursor(edit, target, extend):
+        if extend:
+            if edit.get("selection_anchor") is None:
+                edit["selection_anchor"] = edit["cursor"]
+        else:
+            edit["selection_anchor"] = None
+        edit["cursor"] = max(0, min(len(edit["value"]), target))
+        edit["preferred_column"] = None
+
+    @staticmethod
+    def _replace_text_range(edit, start, end, replacement):
+        value = edit["value"]
+        start = max(0, min(len(value), start))
+        end = max(start, min(len(value), end))
+        edit["value"] = value[:start] + replacement + value[end:]
+        edit["cursor"] = start + len(replacement)
+        edit["selection_anchor"] = None
+        edit["preferred_column"] = None
+
+    def _replace_text_selection(self, edit, replacement):
+        selection = self._text_selection_range(edit)
+        start, end = selection or (edit["cursor"], edit["cursor"])
+        self._replace_text_range(edit, start, end, replacement)
+
+    def _copy_text_selection(self, edit):
+        selection = self._text_selection_range(edit)
+        if selection is None:
+            return False
+        start, end = selection
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(edit["value"][start:end])
+        except tk.TclError as exc:
+            print(f"Text clipboard copy failed: {exc!r}")
+            self.status("Text clipboard copy failed")
+            return False
+        return True
+
     def _text_keypress(self, event):
         if self.text_edit is None:
             return
         edit = self.text_edit
         value = edit["value"]
         cursor = edit["cursor"]
-        if event.keysym == "Escape":
+        key = event.keysym.lower()
+        control = bool(event.state & 0x0004)
+        shift = bool(event.state & 0x0001)
+        selection = self._text_selection_range(edit)
+
+        if key == "escape":
             return self.close_and_copy(event)
-        elif event.keysym == "Return":
-            # Enter always inserts a newline; leaving the textbox controls
-            # the transition to the move/confirm stage.
-            edit["value"] = value[:cursor] + "\n" + value[cursor:]
-            edit["cursor"] += 1
+
+        if control and key == "a":
+            edit["selection_anchor"] = 0
+            edit["cursor"] = len(value)
+            edit["preferred_column"] = None
             self._update_live_text()
-        elif event.keysym == "BackSpace":
-            if cursor > 0:
-                edit["value"] = value[:cursor-1] + value[cursor:]
-                edit["cursor"] -= 1
-                self._update_live_text()
-        elif event.keysym == "Delete":
-            if cursor < len(value):
-                edit["value"] = value[:cursor] + value[cursor+1:]
-                self._update_live_text()
-        elif event.keysym == "Left":
-            edit["cursor"] = max(0, cursor - 1)
-            self._update_live_text()
-        elif event.keysym == "Right":
-            edit["cursor"] = min(len(value), cursor + 1)
-            self._update_live_text()
-        elif event.keysym == "Home":
-            edit["cursor"] = value.rfind("\n", 0, cursor) + 1
-            self._update_live_text()
-        elif event.keysym == "End":
-            line_end = value.find("\n", cursor)
-            edit["cursor"] = len(value) if line_end < 0 else line_end
-            self._update_live_text()
-        elif event.keysym in ("Up", "Down", "Shift_L", "Shift_R", "Control_L", "Control_R"):
             return "break"
-        elif event.char and event.char.isprintable():
-            edit["value"] = value[:cursor] + event.char + value[cursor:]
-            edit["cursor"] += len(event.char)
+        if control and key == "c":
+            self._copy_text_selection(edit)
+            return "break"
+        if control and key == "x":
+            if self._copy_text_selection(edit):
+                self._replace_text_selection(edit, "")
+                self._update_live_text()
+            return "break"
+        if control and key == "v":
+            try:
+                pasted = self.win.clipboard_get()
+            except tk.TclError as exc:
+                print(f"Text clipboard paste failed: {exc!r}")
+                self.status("Clipboard does not contain text")
+                return "break"
+            pasted = pasted.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+            self._replace_text_selection(edit, pasted)
+            self._update_live_text()
+            return "break"
+
+        if key == "return":
+            self._replace_text_selection(edit, "\n")
+            self._update_live_text()
+            return "break"
+
+        if key == "backspace":
+            if selection is not None:
+                self._replace_text_selection(edit, "")
+            elif cursor > 0:
+                start = self._text_word_boundary(value, cursor, -1) if control else cursor - 1
+                self._replace_text_range(edit, start, cursor, "")
+            self._update_live_text()
+            return "break"
+        if key == "delete":
+            if selection is not None:
+                self._replace_text_selection(edit, "")
+            elif cursor < len(value):
+                end = self._text_word_boundary(value, cursor, 1) if control else cursor + 1
+                self._replace_text_range(edit, cursor, end, "")
+            self._update_live_text()
+            return "break"
+
+        if key in ("left", "right"):
+            direction = -1 if key == "left" else 1
+            if selection is not None and not shift:
+                target = selection[0] if direction < 0 else selection[1]
+            elif control:
+                target = self._text_word_boundary(value, cursor, direction)
+            else:
+                target = cursor + direction
+            self._move_text_cursor(edit, target, shift)
+            self._update_live_text()
+            return "break"
+        if key in ("home", "end"):
+            if control:
+                target = 0 if key == "home" else len(value)
+            elif key == "home":
+                target = value.rfind("\n", 0, cursor) + 1
+            else:
+                line_end = value.find("\n", cursor)
+                target = len(value) if line_end < 0 else line_end
+            self._move_text_cursor(edit, target, shift)
+            self._update_live_text()
+            return "break"
+        if key in ("up", "down"):
+            direction = -1 if key == "up" else 1
+            target, preferred_column = self._text_vertical_cursor(
+                value, cursor, direction, edit.get("preferred_column")
+            )
+            self._move_text_cursor(edit, target, shift)
+            edit["preferred_column"] = preferred_column
+            self._update_live_text()
+            return "break"
+
+        if key in ("shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r"):
+            return "break"
+        if event.char and event.char.isprintable():
+            self._replace_text_selection(edit, event.char)
             self._update_live_text()
         return "break"
 
