@@ -10,10 +10,300 @@ from tkinter import colorchooser, messagebox
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageTk
 
 from screenocr_common import (
-    SHOW_STROKE_OVERLAY,
+    DEFAULT_EDITOR_PREFERENCES,
+    DEFAULT_SHORTCUTS,
+    DEFAULT_TOOLBAR_ORDER,
+    EDITOR_PREFERENCES,
+    SHORTCUTS,
+    SHORTCUT_REMAP_STATE,
     copy_image_to_clipboard,
     hex_to_rgb,
+    save_editor_preferences,
+    save_shortcuts,
+    validate_editor_preferences,
+    validate_shortcuts,
 )
+
+
+class ShortcutRemapDialog:
+    """Dialog for assigning unique keys to editor tools and capture actions."""
+
+    ACTIONS = (
+        ("tool_pen", "Pen tool"),
+        ("tool_highlighter", "Highlighter tool"),
+        ("tool_line", "Line tool"),
+        ("tool_arrow", "Arrow tool"),
+        ("tool_rect", "Rectangle tool"),
+        ("tool_ellipse", "Ellipse tool"),
+        ("tool_text", "Text tool"),
+        ("tool_eraser", "Eraser tool"),
+        ("tool_crop", "Crop tool"),
+        ("capture_screenshot", "Screenshot capture (global)"),
+        ("capture_ocr", "Text OCR capture (global)"),
+        ("repeat_screenshot", "Repeat screenshot (global)"),
+    )
+
+    def __init__(self, parent, on_saved):
+        self.on_saved = on_saved
+        self.window = tk.Toplevel(parent)
+        self.window.title("Remap Shortcut Keys")
+        self.window.configure(bg="#0f1218")
+        self.window.transient(parent)
+        self.window.resizable(False, False)
+        SHORTCUT_REMAP_STATE["active"] = True
+
+        body = tk.Frame(self.window, bg="#0f1218", padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body,
+            text="Click a field and press the key you want to assign.",
+            bg="#0f1218", fg="#e8eaf0", font=("Segoe UI", 9),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+        tk.Label(
+            body,
+            text="Tool keys use letters; capture keys use letters or F1-F12. "
+                 "Keys must be unique. Hidden tools' shortcut fields are disabled; "
+                 "global capture keys work system-wide.",
+            bg="#0f1218", fg="#9aa3b2", font=("Segoe UI", 8),
+            wraplength=360, justify="left",
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 12))
+
+        self.variables = {}
+        self.entries = {}
+        self.tool_shortcut_entries = {}
+        shortcut_rows_per_column = (len(self.ACTIONS) + 1) // 2
+        for index, (action, label) in enumerate(self.ACTIONS):
+            column_group = index // shortcut_rows_per_column
+            row = index % shortcut_rows_per_column + 2
+            label_column = column_group * 2
+            tk.Label(
+                body, text=label, bg="#0f1218", fg="#9aa3b2",
+                font=("Segoe UI", 9), anchor="w",
+            ).grid(row=row, column=label_column, sticky="w", padx=(0, 10), pady=2)
+            variable = tk.StringVar(master=self.window, value=SHORTCUTS[action])
+            entry = tk.Entry(
+                body, textvariable=variable, width=8, justify="center",
+                bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+                relief="flat", bd=0, font=("Segoe UI", 10),
+                highlightthickness=1, highlightbackground="#2a303c",
+                highlightcolor="#4f7cff",
+                disabledbackground="#11141a", disabledforeground="#737d8b",
+            )
+            entry.grid(row=row, column=label_column + 1, sticky="e", pady=2)
+            entry.bind(
+                "<KeyPress>",
+                lambda event, target=variable: self._capture_key(event, target)
+            )
+            self.variables[action] = variable
+            self.entries[action] = entry
+            if action.startswith("tool_"):
+                self.tool_shortcut_entries[action[5:]] = entry
+
+        self.number_keys_var = tk.BooleanVar(
+            master=self.window,
+            value=EDITOR_PREFERENCES["number_keys_adjust_stroke"],
+        )
+        self.notification_duration_var = tk.StringVar(
+            master=self.window,
+            value=str(EDITOR_PREFERENCES["notification_duration_seconds"]),
+        )
+        self.toolbar_order = list(EDITOR_PREFERENCES["toolbar_order"])
+        visible_tools = set(EDITOR_PREFERENCES["visible_toolbar_tools"])
+        self.toolbar_visibility_vars = {
+            key: tk.BooleanVar(master=self.window, value=key in visible_tools)
+            for key in self.toolbar_order
+        }
+
+        preferences_frame = tk.LabelFrame(
+            body, text="Preferences", bg="#0f1218", fg="#9aa3b2",
+            bd=1, relief="solid", padx=8, pady=6,
+        )
+        preferences_frame.grid(
+            row=shortcut_rows_per_column + 2, column=0, columnspan=4,
+            sticky="ew", pady=(12, 0),
+        )
+        tk.Checkbutton(
+            preferences_frame,
+            text="Number keys 1–9 adjust stroke size",
+            variable=self.number_keys_var,
+            bg="#0f1218", fg="#e8eaf0", activebackground="#0f1218",
+            activeforeground="#ffffff", selectcolor="#1c212b",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
+        duration_row = tk.Frame(preferences_frame, bg="#0f1218")
+        duration_row.pack(fill="x", pady=(4, 8))
+        tk.Label(
+            duration_row, text="Notification duration (seconds)",
+            bg="#0f1218", fg="#e8eaf0", font=("Segoe UI", 9),
+        ).pack(side="left")
+        tk.Spinbox(
+            duration_row, from_=1, to=60, width=5,
+            textvariable=self.notification_duration_var,
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            relief="flat", bd=0,
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff", font=("Segoe UI", 9),
+        ).pack(side="right")
+
+        toolbar_frame = tk.LabelFrame(
+            preferences_frame, text="Toolbar tools (top to bottom)",
+            bg="#0f1218", fg="#9aa3b2", bd=1, relief="solid",
+            padx=6, pady=4,
+        )
+        toolbar_frame.pack(fill="x")
+        self.toolbar_rows_frame = tk.Frame(toolbar_frame, bg="#0f1218")
+        self.toolbar_rows_frame.pack(fill="x")
+        self._render_toolbar_rows()
+
+        buttons = tk.Frame(body, bg="#0f1218")
+        buttons.grid(row=shortcut_rows_per_column + 3, column=0, columnspan=4,
+                     sticky="ew", pady=(14, 0))
+        tk.Button(
+            buttons, text="Reset defaults", command=self._reset_defaults,
+            bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
+            activeforeground="#ffffff", relief="flat", bd=0, padx=10, pady=6,
+        ).pack(side="left")
+        tk.Button(
+            buttons, text="Cancel", command=self._close,
+            bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
+            activeforeground="#ffffff", relief="flat", bd=0, padx=10, pady=6,
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            buttons, text="Save", command=self._save,
+            bg="#4f7cff", fg="#ffffff", activebackground="#3d63d6",
+            activeforeground="#ffffff", relief="flat", bd=0, padx=14, pady=6,
+        ).pack(side="right")
+
+        self.window.bind("<Escape>", lambda _event: self._close())
+        self.window.bind("<Destroy>", self._on_destroy, add="+")
+        self.window.protocol("WM_DELETE_WINDOW", self._close)
+        self.window.update_idletasks()
+        self.window.grab_set()
+        self.window.focus_set()
+
+    @staticmethod
+    def _capture_key(event, variable):
+        key = event.keysym.upper()
+        if (
+            (len(key) == 1 and "A" <= key <= "Z")
+            or (key.startswith("F") and key[1:].isdigit()
+                and 1 <= int(key[1:]) <= 12)
+        ):
+            variable.set(key)
+        return "break"
+
+    def _reset_defaults(self):
+        for action, default in DEFAULT_SHORTCUTS.items():
+            self.variables[action].set(default)
+        self.number_keys_var.set(
+            DEFAULT_EDITOR_PREFERENCES["number_keys_adjust_stroke"]
+        )
+        self.notification_duration_var.set(
+            str(DEFAULT_EDITOR_PREFERENCES["notification_duration_seconds"])
+        )
+        self.toolbar_order = list(DEFAULT_TOOLBAR_ORDER)
+        for key in self.toolbar_visibility_vars:
+            self.toolbar_visibility_vars[key].set(
+                key in DEFAULT_EDITOR_PREFERENCES["visible_toolbar_tools"]
+            )
+        self._render_toolbar_rows()
+
+    def _render_toolbar_rows(self):
+        labels = {key: label for key, label, _shortcut in ImageEditor.TOOLS}
+        for child in self.toolbar_rows_frame.winfo_children():
+            child.destroy()
+        for index, key in enumerate(self.toolbar_order):
+            row = tk.Frame(self.toolbar_rows_frame, bg="#0f1218")
+            row.pack(fill="x")
+            tk.Checkbutton(
+                row, text=labels[key],
+                variable=self.toolbar_visibility_vars[key],
+                command=lambda tool=key: self._update_tool_shortcut_state(tool),
+                bg="#0f1218", fg="#e8eaf0", activebackground="#0f1218",
+                activeforeground="#ffffff", selectcolor="#1c212b",
+                font=("Segoe UI", 9),
+            ).pack(side="left")
+            tk.Button(
+                row, text="Down", width=5,
+                state=tk.NORMAL if index < len(self.toolbar_order) - 1 else tk.DISABLED,
+                command=lambda tool=key: self._move_toolbar_tool(tool, 1),
+                bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
+                activeforeground="#ffffff", relief="flat", bd=0,
+            ).pack(side="right", padx=(4, 0))
+            tk.Button(
+                row, text="Up", width=5,
+                state=tk.NORMAL if index > 0 else tk.DISABLED,
+                command=lambda tool=key: self._move_toolbar_tool(tool, -1),
+                bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
+                activeforeground="#ffffff", relief="flat", bd=0,
+            ).pack(side="right")
+        self._update_tool_shortcut_states()
+
+    def _update_tool_shortcut_states(self):
+        for key in self.toolbar_order:
+            self._update_tool_shortcut_state(key)
+
+    def _update_tool_shortcut_state(self, key):
+        state = (
+            tk.NORMAL
+            if self.toolbar_visibility_vars[key].get()
+            else tk.DISABLED
+        )
+        self.tool_shortcut_entries[key].configure(state=state)
+
+    def _move_toolbar_tool(self, key, offset):
+        index = self.toolbar_order.index(key)
+        destination = index + offset
+        if 0 <= destination < len(self.toolbar_order):
+            self.toolbar_order[index], self.toolbar_order[destination] = (
+                self.toolbar_order[destination],
+                self.toolbar_order[index],
+            )
+            self._render_toolbar_rows()
+
+    def _save(self):
+        updated = {
+            action: variable.get()
+            for action, variable in self.variables.items()
+        }
+        try:
+            duration = int(self.notification_duration_var.get())
+            preferences = {
+                "number_keys_adjust_stroke": self.number_keys_var.get(),
+                "notification_duration_seconds": duration,
+                "toolbar_order": self.toolbar_order,
+                "visible_toolbar_tools": [
+                    key for key in self.toolbar_order
+                    if self.toolbar_visibility_vars[key].get()
+                ],
+            }
+            validated_shortcuts = validate_shortcuts(updated)
+            validated_preferences = validate_editor_preferences(preferences)
+        except (TypeError, ValueError) as exc:
+            messagebox.showerror(
+                "Shortcut settings", str(exc), parent=self.window
+            )
+            return
+        try:
+            save_shortcuts(validated_shortcuts)
+            save_editor_preferences(validated_preferences)
+        except (OSError, ValueError, RuntimeError) as exc:
+            messagebox.showerror(
+                "Shortcut settings", str(exc), parent=self.window
+            )
+            return
+        self.on_saved()
+        self._close()
+
+    def _close(self):
+        SHORTCUT_REMAP_STATE["active"] = False
+        self.window.destroy()
+
+    def _on_destroy(self, event):
+        if event.widget is self.window:
+            SHORTCUT_REMAP_STATE["active"] = False
 
 
 class ToolTip:
@@ -164,7 +454,25 @@ class ImageEditor:
         self.win.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{max(0, (sh - win_h) // 3)}")
         self.win.minsize(420, 420)
 
-        self.tool = tk.StringVar(master=self.win, value="pen")
+        visible_tools = set(EDITOR_PREFERENCES["visible_toolbar_tools"])
+        initial_tool = "pen" if "pen" in visible_tools else next(
+            key for key in EDITOR_PREFERENCES["toolbar_order"]
+            if key in visible_tools
+        )
+        if initial_tool == "crop":
+            self.crop_return_tool = next(
+                (
+                    key for key in EDITOR_PREFERENCES["toolbar_order"]
+                    if key in visible_tools and key != "crop"
+                ),
+                "crop",
+            )
+        self.tool = tk.StringVar(master=self.win, value=initial_tool)
+        self.tool_shortcut_bindings = []
+        self.number_key_bindings = {}
+        self.eraser_mode_bindings = []
+        self.tool_shortcut_tips = {}
+        self.whole_annotation_erase_active = False
         self.thickness = tk.IntVar(master=self.win, value=4)
         self.status_var = tk.StringVar(master=self.win, value="")
         self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
@@ -176,10 +484,10 @@ class ImageEditor:
         )
         self.crop_x_var = tk.StringVar(master=self.win, value="0")
         self.crop_y_var = tk.StringVar(master=self.win, value="0")
-        self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=SHOW_STROKE_OVERLAY)
         self._build_ui()
         # Use a fixed, textured backdrop instead of platform-dependent acrylic.
         self.tool.trace_add("write", lambda *_: self._tool_changed())
+        self._tool_changed()
         self.win.lift()
         self.win.focus_force()
 
@@ -240,9 +548,7 @@ class ImageEditor:
             highlightbackground="#1c212b",
             highlightcolor="#1c212b",
         )
-        win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
-        win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
-        for key, label, shortcut in self.TOOLS:
+        for key, label, _default_shortcut in self.TOOLS:
             btn = tk.Button(
                 tools_frame, image=self.tool_icon_images[key],
                 command=lambda k=key: self.select_tool(k), **icon_button_style
@@ -251,11 +557,16 @@ class ImageEditor:
             self.tool_buttons[key] = btn
             btn.bind("<Enter>", lambda e, k=key, b=btn: self.tool.get() != k and b.configure(bg="#2a3140"), add="+")
             btn.bind("<Leave>", lambda e: self._update_tool_buttons(), add="+")
-            ToolTip(btn, f"{label}  ·  {shortcut}")
-        separator(bar)
-
-        # Color swatches remain individually visible.
-        colors_frame = tk.Frame(bar, bg="#11141a")
+            shortcut = SHORTCUTS[f"tool_{key}"]
+            tooltip = f"{label}  ·  {shortcut}"
+            if key == "eraser":
+                tooltip += "  ·  Shift+E (hold)"
+            self.tool_shortcut_tips[key] = ToolTip(btn, tooltip)
+        # Stroke colors are hidden while the eraser is active.
+        self.color_controls_section = tk.Frame(bar, bg="#11141a")
+        self.color_controls_section.pack(side="left")
+        separator(self.color_controls_section)
+        colors_frame = tk.Frame(self.color_controls_section, bg="#11141a")
         colors_frame.pack(side="left")
         self.color_buttons = {}
         for c in self.COLORS:
@@ -337,9 +648,8 @@ class ImageEditor:
         self.more_menu.add_command(label="Copy to Clipboard   (C)", command=self.copy_to_clipboard)
         self.more_menu.add_command(label="Open in Paint", command=self.open_in_paint)
         self.more_menu.add_separator()
-        self.more_menu.add_checkbutton(
-            label="Show stroke icon overlay", variable=self.show_stroke_overlay,
-            command=self._toggle_stroke_overlay
+        self.more_menu.add_command(
+            label="Remap Shortcut Keys", command=self._show_shortcut_remap
         )
         self.more_menu.add_separator()
         self.more_menu.add_command(label="Delete image", command=self.delete_image)
@@ -604,47 +914,13 @@ class ImageEditor:
         win.bind("<KeyPress-B>", self._toggle_borderless_shortcut)
         win.bind("<Return>", self.apply_crop)
         win.bind("<Escape>", self.close_and_copy)
-        win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
-        win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
-        for key, label, shortcut in self.TOOLS:
-            win.bind(f"<KeyPress-{shortcut.lower()}>", lambda e, k=key: self.select_tool(k))
-            win.bind(f"<KeyPress-{shortcut.upper()}>", lambda e, k=key: self.select_tool(k))
-        # Number keys 1-9 set the stroke size directly (in pixels).
-        for size in range(1, 10):
-            win.bind(
-                f"<KeyPress-{size}>",
-                lambda e, s=size: self.set_stroke_size(s)
-            )
+        self._apply_toolbar_preferences()
+        self._bind_tool_shortcuts()
+        self._bind_number_shortcuts()
+        self._bind_eraser_mode_shortcuts()
         win.bind("<Left>", lambda e: self.rotate(False))
         win.bind("<Right>", lambda e: self.rotate(True))
         win.protocol("WM_DELETE_WINDOW", self.close)
-
-    def _toggle_stroke_overlay(self):
-        self._draw_stroke_overlay()
-
-    def _draw_stroke_overlay(self):
-        if not hasattr(self, "canvas"):
-            return
-        self.canvas.delete("stroke_overlay")
-        if not self.show_stroke_overlay.get() or self.borderless_mode:
-            return
-        size = self.thickness.get() * (self.HIGHLIGHT_FACTOR if self.tool.get() == "highlighter" else 1)
-        if self.tool.get() == "eraser":
-            fill = "#d1d5db"
-        elif self.tool.get() == "highlighter":
-            fill = self.HIGHLIGHT_COLOR
-        else:
-            fill = self.color
-        diameter = max(3, min(64, size * self.scale))
-        inset = max(12, diameter / 2 + 7)
-        x, y = inset, self.canvas.winfo_height() - inset
-        # Tk stipple gives the preview a translucent appearance without a separate window.
-        self.canvas.create_oval(
-            x - diameter / 2, y - diameter / 2,
-            x + diameter / 2, y + diameter / 2,
-            fill=fill, outline="#ffffff", width=1, stipple="gray50",
-            tags="stroke_overlay"
-        )
 
     def _hide_cursor_stroke_preview(self, _event=None):
         self.cursor_preview_pos = None
@@ -686,15 +962,114 @@ class ImageEditor:
             self._activate_crop()
         return "break"
 
+    def _bind_tool_shortcuts(self):
+        for sequence in self.tool_shortcut_bindings:
+            self.win.unbind(sequence)
+        self.tool_shortcut_bindings.clear()
+        visible_tools = set(EDITOR_PREFERENCES["visible_toolbar_tools"])
+        for key, _label, _default_shortcut in self.TOOLS:
+            if key not in visible_tools:
+                continue
+            shortcut = SHORTCUTS[f"tool_{key}"]
+            for keysym in dict.fromkeys((shortcut.lower(), shortcut.upper())):
+                sequence = f"<KeyPress-{keysym}>"
+                self.win.bind(
+                    sequence, lambda _event, tool=key: self.select_tool(tool)
+                )
+                self.tool_shortcut_bindings.append(sequence)
+
+    def _bind_number_shortcuts(self):
+        for sequence, binding_id in self.number_key_bindings.items():
+            self.win.unbind(sequence, binding_id)
+        self.number_key_bindings.clear()
+        if not EDITOR_PREFERENCES["number_keys_adjust_stroke"]:
+            return
+        for size in range(1, 10):
+            sequence = f"<KeyPress-{size}>"
+            binding_id = self.win.bind(
+                sequence,
+                lambda _event, stroke_size=size: self.set_stroke_size(stroke_size),
+                add="+",
+            )
+            self.number_key_bindings[sequence] = binding_id
+
+    def _bind_eraser_mode_shortcuts(self):
+        for sequence, binding_id in self.eraser_mode_bindings:
+            self.win.unbind(sequence, binding_id)
+        self.eraser_mode_bindings.clear()
+        if "eraser" not in EDITOR_PREFERENCES["visible_toolbar_tools"]:
+            if self.whole_annotation_erase_active:
+                self._end_whole_annotation_erase()
+            return
+        bindings = (
+            ("<Shift-KeyPress-e>", self._start_whole_annotation_erase),
+            ("<Shift-KeyPress-E>", self._start_whole_annotation_erase),
+            ("<KeyRelease-e>", self._end_whole_annotation_erase),
+            ("<KeyRelease-E>", self._end_whole_annotation_erase),
+            ("<KeyRelease-Shift_L>", self._end_whole_annotation_erase),
+            ("<KeyRelease-Shift_R>", self._end_whole_annotation_erase),
+        )
+        for sequence, callback in bindings:
+            binding_id = self.win.bind(sequence, callback, add="+")
+            self.eraser_mode_bindings.append((sequence, binding_id))
+
+    def _apply_toolbar_preferences(self):
+        visible_tools = set(EDITOR_PREFERENCES["visible_toolbar_tools"])
+        for button in self.tool_buttons.values():
+            button.pack_forget()
+        for key in EDITOR_PREFERENCES["toolbar_order"]:
+            if key in visible_tools:
+                self.tool_buttons[key].pack(side="left", padx=2)
+        if self.tool.get() not in visible_tools:
+            next_tool = next(
+                key for key in EDITOR_PREFERENCES["toolbar_order"]
+                if key in visible_tools
+            )
+            self.select_tool(next_tool)
+            if next_tool == "crop":
+                self.crop_return_tool = next(
+                    (
+                        key for key in EDITOR_PREFERENCES["toolbar_order"]
+                        if key in visible_tools and key != "crop"
+                    ),
+                    "crop",
+                )
+
+    def _refresh_shortcuts(self):
+        self._apply_toolbar_preferences()
+        self._bind_tool_shortcuts()
+        self._bind_number_shortcuts()
+        self._bind_eraser_mode_shortcuts()
+        for key, label, _default_shortcut in self.TOOLS:
+            tooltip = f"{label}  ·  {SHORTCUTS[f'tool_{key}']}"
+            if key == "eraser":
+                tooltip += "  ·  Shift+E (hold)"
+            self.tool_shortcut_tips[key].set_text(tooltip)
+
+    def _show_shortcut_remap(self):
+        ShortcutRemapDialog(self.win, self._refresh_shortcuts)
+
     def _update_tool_buttons(self):
         for key, btn in self.tool_buttons.items():
             active = self.tool.get() == key
+            whole_erase_active = (
+                key == "eraser" and self.whole_annotation_erase_active
+            )
             btn.configure(
-                bg="#4f7cff" if active else "#1c212b",
-                fg="#ffffff" if active else "#e8eaf0",
-                activebackground="#3d63d6" if active else "#2a3140",
-                highlightbackground="#8fa8ff" if active else "#1c212b",
-                highlightcolor="#8fa8ff" if active else "#1c212b",
+                bg="#e53935" if whole_erase_active else "#4f7cff" if active else "#1c212b",
+                fg="#ffffff" if active or whole_erase_active else "#e8eaf0",
+                activebackground=(
+                    "#c62828" if whole_erase_active
+                    else "#3d63d6" if active else "#2a3140"
+                ),
+                highlightbackground=(
+                    "#ff8a80" if whole_erase_active
+                    else "#8fa8ff" if active else "#1c212b"
+                ),
+                highlightcolor=(
+                    "#ff8a80" if whole_erase_active
+                    else "#8fa8ff" if active else "#1c212b"
+                ),
                 relief="flat"
             )
 
@@ -702,10 +1077,11 @@ class ImageEditor:
         for color, btn in self.color_buttons.items():
             selected = color.lower() == self.color.lower()
             btn.configure(
-                relief="solid" if selected else "flat",
-                bd=2 if selected else 1,
-                highlightbackground="#ffffff" if selected else "#4b5363",
-                highlightcolor="#ffffff" if selected else "#4b5363"
+                relief="flat",
+                bd=0 if selected else 1,
+                highlightthickness=2 if selected else 1,
+                highlightbackground="#4f7cff" if selected else "#4b5363",
+                highlightcolor="#4f7cff" if selected else "#4b5363"
             )
 
     def _update_thickness_preview(self):
@@ -723,7 +1099,6 @@ class ImageEditor:
         if hasattr(self, "stroke_tip"):
             self.stroke_tip.set_text(f"Stroke size: {self.thickness.get()} px")
         if hasattr(self, "canvas"):
-            self._draw_stroke_overlay()
             self._draw_cursor_stroke_preview()
 
     def _draw_stroke_slider(self):
@@ -773,7 +1148,6 @@ class ImageEditor:
                 highlightcolor="#ffffff",
             )
             self._update_tool_sidebars()
-            self.canvas.delete("stroke_overlay")
             self._show_corner_grips()
             self.status("Borderless + pinned · click image to restore")
         else:
@@ -785,7 +1159,6 @@ class ImageEditor:
             self.status("Normal window restored")
             self.win.update_idletasks()
             self.win.lift()
-            self._draw_stroke_overlay()
 
     def _toggle_borderless_shortcut(self, event=None):
         if self.text_edit is None:
@@ -837,7 +1210,12 @@ class ImageEditor:
     def _on_ctrl_wheel(self, event):
         # Keep the image point under the pointer stationary through the animation.
         factor = 1.12 if event.delta > 0 else 1 / 1.12
-        target = max(0.15, min(5.0, self.zoom_target * factor))
+        cw = max(self.canvas.winfo_width(), 50)
+        ch = max(self.canvas.winfo_height(), 50)
+        W, H = self.base.size
+        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        minimum_zoom = self._crop_minimum_zoom(fit_scale)
+        target = max(minimum_zoom, min(5.0, self.zoom_target * factor))
         if target == self.zoom_target:
             return "break"
 
@@ -858,26 +1236,26 @@ class ImageEditor:
         elapsed = min(0.05, max(0.001, now - self.zoom_last_frame))
         self.zoom_last_frame = now
 
-        current_log = math.log(self.zoom_factor)
+        cw = max(self.canvas.winfo_width(), 50)
+        ch = max(self.canvas.winfo_height(), 50)
+        W, H = self.base.size
+        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        minimum_zoom = self._crop_minimum_zoom(fit_scale)
+        self.zoom_target = max(minimum_zoom, self.zoom_target)
+        current_log = math.log(max(minimum_zoom, self.zoom_factor))
         target_log = math.log(self.zoom_target)
         alpha = 1.0 - math.exp(-elapsed / 0.045)
         next_log = current_log + (target_log - current_log) * alpha
         if abs(target_log - next_log) < 0.001:
             self.zoom_factor = self.zoom_target
         else:
-            self.zoom_factor = math.exp(next_log)
+            self.zoom_factor = max(minimum_zoom, math.exp(next_log))
 
-        cw = max(self.canvas.winfo_width(), 50)
-        ch = max(self.canvas.winfo_height(), 50)
-        W, H = self.base.size
-        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
         self.scale = max(0.05, fit_scale * self.zoom_factor)
         anchor_x, anchor_y, image_x, image_y = self.zoom_anchor
         self.ox = anchor_x - image_x * self.scale
         self.oy = anchor_y - image_y * self.scale
         self.refresh()
-        if self.tool.get() == "crop" and self.crop_box is not None:
-            self._update_crop_from_canvas_box()
         if self.zoom_factor != self.zoom_target:
             self.zoom_animation_job = self.win.after(16, self._animate_zoom)
 
@@ -895,6 +1273,34 @@ class ImageEditor:
         # While text is active, Shift+wheel adjusts its font size; otherwise the brush.
         direction = 1 if event.delta > 0 else -1
         return self._change_active_size(direction)
+
+    def _crop_minimum_zoom(self, fit_scale):
+        if (
+            self.tool.get() != "crop"
+            or self.crop_box is None
+            or self.crop_canvas_box is None
+        ):
+            return 0.15
+        cx0, cy0, cx1, cy1 = self.crop_canvas_box
+        W, H = self.base.size
+        return max(
+            0.15,
+            (cx1 - cx0 + 1) / (W * fit_scale),
+            (cy1 - cy0 + 1) / (H * fit_scale),
+        )
+
+    def _clamp_image_to_crop(self, ox, oy, image_w, image_h):
+        if (
+            self.tool.get() != "crop"
+            or self.crop_box is None
+            or self.crop_canvas_box is None
+        ):
+            return ox, oy
+        cx0, cy0, cx1, cy1 = self.crop_canvas_box
+        return (
+            min(max(ox, cx1 - image_w), cx0),
+            min(max(oy, cy1 - image_h), cy0),
+        )
 
     def _pan_start(self, event):
         self.pan_last = (event.x, event.y)
@@ -924,11 +1330,9 @@ class ImageEditor:
 
         new_ox = min(max(self.ox + dx, min_ox), max_ox)
         new_oy = min(max(self.oy + dy, min_oy), max_oy)
-
-        if self.tool.get() == "crop" and self.crop_canvas_box is not None:
-            cx0, cy0, cx1, cy1 = self.crop_canvas_box
-            new_ox = min(max(new_ox, cx1 - image_w), cx0)
-            new_oy = min(max(new_oy, cy1 - image_h), cy0)
+        new_ox, new_oy = self._clamp_image_to_crop(
+            new_ox, new_oy, image_w, image_h
+        )
 
         actual_dx = new_ox - self.ox
         actual_dy = new_oy - self.oy
@@ -1006,11 +1410,18 @@ class ImageEditor:
             self.stroke_controls_section.pack_forget()
         else:
             self.stroke_controls_section.pack(side="left", before=self.actions_frame)
+        if active_tool == "eraser":
+            self.color_controls_section.pack_forget()
+        elif active_tool in ("text", "crop"):
+            self.color_controls_section.pack(side="left", before=self.actions_frame)
+        else:
+            self.color_controls_section.pack(
+                side="left", before=self.stroke_controls_section
+            )
         self._update_tool_sidebars()
         if not self.color_touched:  # yellow for the highlighter, red otherwise
             self._apply_color(self.HIGHLIGHT_COLOR if active_tool == "highlighter" else self.DEFAULT_COLOR)
         if hasattr(self, "canvas"):
-            self._draw_stroke_overlay()
             self._draw_cursor_stroke_preview()
             self._update_resolution_display()
         if active_tool == "crop":
@@ -1056,6 +1467,9 @@ class ImageEditor:
         ch = max(self.canvas.winfo_height(), 50)
         W, H = self.base.size
         fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        minimum_zoom = self._crop_minimum_zoom(fit_scale)
+        self.zoom_factor = max(minimum_zoom, self.zoom_factor)
+        self.zoom_target = max(minimum_zoom, self.zoom_target)
         self.scale = max(0.05, fit_scale * self.zoom_factor)
         dw, dh = max(1, int(W * self.scale)), max(1, int(H * self.scale))
         if not self.has_rendered_image:
@@ -1069,6 +1483,9 @@ class ImageEditor:
             # when needed to preserve the rule that at least 10% stays visible.
             self.ox = min(max(self.ox, -0.9 * dw), cw - 0.1 * dw)
             self.oy = min(max(self.oy, -0.9 * dh), ch - 0.1 * dh)
+        self.ox, self.oy = self._clamp_image_to_crop(
+            self.ox, self.oy, dw, dh
+        )
         image_x, image_y = self.ox, self.oy
         if self.scale == 1.0:
             disp = self.base
@@ -1108,8 +1525,12 @@ class ImageEditor:
         self.photo_bounds = (
             image_x, image_y, image_x + disp.width, image_y + disp.height
         )
+        if self.tool.get() == "crop":
+            if self.crop_box is None:
+                self._activate_crop()
+            elif self.crop_canvas_box is not None:
+                self._update_crop_from_canvas_box()
         self._draw_crop_box()
-        self._draw_stroke_overlay()
         self._draw_cursor_stroke_preview()
         if self.text_edit is not None:
             self._update_live_text()
@@ -1364,23 +1785,31 @@ class ImageEditor:
                             foreground="#c9ced8", lmargin1=14,
                             lmargin2=14, spacing1=1, spacing3=7)
 
+        visible_toolbar_tools = set(EDITOR_PREFERENCES["visible_toolbar_tools"])
+
+        def tool_help_name(key, label):
+            name = f"{label} ({SHORTCUTS[f'tool_{key}']})"
+            if key not in visible_toolbar_tools:
+                name += " — hidden; shortcut disabled"
+            return name
+
         sections = [
             ("Tools", [
-                ("Pen (P)", "Draw freehand using the selected color and stroke size."),
-                ("Highlighter (H)", "Draw translucent, thicker strokes. Its width is four times the selected stroke size."),
-                ("Line (L)", "Click and drag to draw a straight line."),
-                ("Arrow (A)", "Click and drag to draw an arrow pointing toward the end of the drag."),
-                ("Rectangle (R)", "Click and drag to draw a rectangle."),
-                ("Ellipse (O)", "Click and drag to draw an ellipse."),
-                ("Text (T)", "Click the image and type. Enter inserts a new line. Click outside once to show the selection border and move handle. Drag the text or handle to reposition it; click outside again or switch tools to confirm. Press Escape to close the editor and copy the image."),
-                ("Eraser (E)", "Draw over the image to erase back to the original screenshot. Stroke size controls the eraser width."),
-                ("Shift + E", "Remove the entire line, highlight, shape, or text annotation touched by the eraser cursor. If the cursor overlaps multiple annotations, all touched annotations are removed."),
-                ("Crop (X)", "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to close the editor and copy the image."),
+                (tool_help_name("pen", "Pen"), "Draw freehand using the selected color and stroke size."),
+                (tool_help_name("highlighter", "Highlighter"), "Draw translucent, thicker strokes. Its width is four times the selected stroke size."),
+                (tool_help_name("line", "Line"), "Click and drag to draw a straight line."),
+                (tool_help_name("arrow", "Arrow"), "Click and drag to draw an arrow pointing toward the end of the drag."),
+                (tool_help_name("rect", "Rectangle"), "Click and drag to draw a rectangle."),
+                (tool_help_name("ellipse", "Ellipse"), "Click and drag to draw an ellipse."),
+                (tool_help_name("text", "Text"), "Click the image and type. Enter inserts a new line. Click outside once to show the selection border and move handle. Drag the text or handle to reposition it; click outside again or switch tools to confirm. Press Escape to close the editor and copy the image."),
+                (tool_help_name("eraser", "Eraser"), "Draw over the image to erase back to the original screenshot. Stroke size controls the eraser width."),
+                ("Shift + E" if "eraser" in visible_toolbar_tools else "Shift + E — disabled with hidden Eraser", "Remove the entire line, highlight, shape, or text annotation touched by the eraser cursor. If the cursor overlaps multiple annotations, all touched annotations are removed."),
+                (tool_help_name("crop", "Crop"), "Click and drag to select a crop area, then press Enter or click Apply Crop. Press Escape to close the editor and copy the image."),
             ]),
             ("Drawing and appearance", [
                 ("Colors", "Click a visible color swatch to use it. Use ＋ to choose any custom color."),
                 ("Stroke slider", "Drag or click the Stroke slider to set brush/eraser thickness from 1 to 40 pixels."),
-                ("Number keys 1–9", "Set the stroke/eraser size directly to the number pressed."),
+                ("Number keys 1–9", "Set stroke/eraser size directly to the number pressed." if EDITOR_PREFERENCES["number_keys_adjust_stroke"] else "Disabled. Enable this option from Remap Shortcut Keys."),
                 ("Shift + mouse wheel", "With an active text box, increase or decrease its font size (1–500 px). Otherwise, change the brush/eraser stroke size."),
                 ("Text settings (▾)", "Set an exact text font size, choose text color, toggle the background behind text, and choose its background color. New text defaults to 18 px."),
             ]),
@@ -1399,7 +1828,13 @@ class ImageEditor:
                 ("C", "Copy the current screenshot to the clipboard."),
                 ("Left / Right arrow", "Rotate the screenshot left / right."),
                 ("Apply Crop", "Commit the selected crop area."),
-                ("Three-dot menu (⋮)", "Contains Save, Undo, Redo, Rotate, Open Folder, Copy to Clipboard, Open in Paint, overlay visibility, Delete image, and this Help guide."),
+                ("Three-dot menu (⋮)", "Contains Save, Undo, Redo, Rotate, Open Folder, Copy to Clipboard, Open in Paint, Remap Shortcut Keys, Delete image, and this Help guide."),
+                ("Remap Shortcut Keys", "Assign unique shortcuts, enable or disable number-key sizing, set the notification duration, and show, hide, or reorder toolbar tools. Hidden tools have inactive shortcuts. Settings are saved for future launches."),
+            ]),
+            ("Global capture shortcuts", [
+                (f"{SHORTCUTS['capture_screenshot']} (hold)", "Select an area, then release to capture and save it."),
+                (f"{SHORTCUTS['capture_ocr']} (hold)", "Select text, then release to copy its OCR result."),
+                (SHORTCUTS["repeat_screenshot"], "Repeat the previous screenshot selection."),
             ]),
         ]
 
@@ -1880,6 +2315,16 @@ class ImageEditor:
         for item in self.annotations:
             self.base.alpha_composite(item["layer"], item["box"][:2])
 
+    def _start_whole_annotation_erase(self, event=None):
+        self.whole_annotation_erase_active = True
+        self._update_tool_buttons()
+        return self.erase_annotation_at_cursor(event)
+
+    def _end_whole_annotation_erase(self, event=None):
+        if self.whole_annotation_erase_active:
+            self.whole_annotation_erase_active = False
+            self._update_tool_buttons()
+
     def erase_annotation_at_cursor(self, event=None):
         """Shift+E removes every whole annotation touched by the eraser cursor."""
         if self.text_edit is not None:
@@ -2075,7 +2520,11 @@ class ImageEditor:
         return right - left, bottom - top
 
     def _activate_crop(self):
-        if not hasattr(self, "canvas") or self.crop_box is not None:
+        if (
+            not hasattr(self, "canvas")
+            or not self.has_rendered_image
+            or self.crop_box is not None
+        ):
             return
         self._set_crop_box((0, 0), self.base.size)
 

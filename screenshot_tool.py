@@ -4,16 +4,17 @@ ScreenOCR (Windows) - system tray app
 Hold a key where you want the selection to START, move the mouse to where it should END,
 then release the key. No mouse clicking needed.
 
+Default shortcuts (remappable from the editor's three-dot menu):
     F1  ->  screenshot of the rectangle: saved as a PNG in SAVE_DIR AND copied to the clipboard.
             A preview pops up bottom-right (X or swipe right to dismiss, click to open the editor).
             The editor (pen, highlighter, shapes, crop, rotate) copies to the clipboard on every change.
     F2  ->  text in the rectangle is read with Windows' built-in OCR and copied to the clipboard
-    F3  ->  instantly repeats the last F1 screenshot (same position and size), saved + copied
-            to the clipboard the same way. Just tap it, no holding. Paused together with F1.
+    F3  ->  instantly repeats the last screenshot (same position and size), saved + copied
+            to the clipboard the same way. Just tap it, no holding. Paused with F1.
             A thin blue border flashes around the area for 0.2 s so you can see where it is.
 
 While the key is held, Esc cancels the selection.
-A paused feature's key behaves normally in other apps (F1 = Help, F2 = Rename, ...).
+A paused feature's shortcut behaves normally in other apps.
 
 Tray icon (bottom-right, maybe under the ^ arrow):
     left-click                 > Pause all / Resume all (resumes exactly the state you had before)
@@ -53,7 +54,14 @@ from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
 
 from image_editor import ImageEditor, ToolTip
-from screenocr_common import SAVE_DIR, copy_image_to_clipboard
+from screenocr_common import (
+    EDITOR_PREFERENCES,
+    SAVE_DIR,
+    SHORTCUTS,
+    SHORTCUT_REMAP_STATE,
+    copy_image_to_clipboard,
+    shortcut_to_vk,
+)
 
 # Make coordinates match real pixels on scaled (HiDPI) displays
 try:
@@ -61,21 +69,17 @@ try:
 except Exception:
     pass
 
-VK_F1 = 0x70
-VK_F2 = 0x71
-VK_F3 = 0x72
 VK_ESCAPE = 0x1B
-HOTKEYS = {VK_F1: "shot", VK_F2: "ocr"}
 KEYDOWN_MSGS = (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
 KEYUP_MSGS = (0x0101, 0x0105)    # WM_KEYUP, WM_SYSKEYUP
 
 events = queue.Queue()
-shot_enabled = True   # individual switch: F1 screenshot
-ocr_enabled = True    # individual switch: F2 text OCR
+shot_enabled = True   # individual switch: screenshot and repeat
+ocr_enabled = True    # individual switch: text OCR
 all_paused = False    # master switch (tray left-click); individual switches are kept as-is
 held_vk = None        # which hotkey is currently held, if any
-f3_down = False       # F3 is physically down (to ignore key auto-repeat)
-last_shot_region = None  # (left, top, width, height) of the latest F1 screenshot
+repeat_down = False   # repeat shortcut is down (to ignore key auto-repeat)
+last_shot_region = None  # (left, top, width, height) of the latest screenshot
 tk_root = None          # the hidden Tk root (set in main)
 current_toast = None    # the screenshot preview popup currently on screen
 listener = None
@@ -115,36 +119,42 @@ def grab_image(left, top, width, height):
 
 # ---------------------------- keyboard hook ---------------------------------
 def keyboard_filter(msg, data):
-    """Runs for every key event. Handles F1/F2 itself and swallows them while their
-    feature is on, so they don't also trigger 'Help' / 'Rename' in the app in front."""
-    global held_vk, f3_down
+    """Handle global capture keys without triggering shortcuts in the foreground app."""
+    global held_vk, repeat_down
+    if SHORTCUT_REMAP_STATE["active"]:
+        return True
     vk = data.vkCode
+    hotkeys = {
+        shortcut_to_vk(SHORTCUTS["capture_screenshot"]): "shot",
+        shortcut_to_vk(SHORTCUTS["capture_ocr"]): "ocr",
+    }
+    repeat_vk = shortcut_to_vk(SHORTCUTS["repeat_screenshot"])
 
-    if vk in HOTKEYS:
+    if vk in hotkeys:
         if held_vk is not None and held_vk != vk:
             # the other hotkey is mid-selection: ignore this one completely
             listener.suppress_event()
         elif msg in KEYDOWN_MSGS:
             if held_vk == vk:  # auto-repeat of the held key
                 listener.suppress_event()
-            elif mode_enabled(HOTKEYS[vk]):
+            elif mode_enabled(hotkeys[vk]):
                 held_vk = vk
-                events.put(("press", HOTKEYS[vk], cursor_pos()))
+                events.put(("press", hotkeys[vk], cursor_pos()))
                 listener.suppress_event()
         elif msg in KEYUP_MSGS and held_vk == vk:
             held_vk = None
             events.put(("release", cursor_pos()))
             listener.suppress_event()
-    elif vk == VK_F3:
+    elif vk == repeat_vk:
         if msg in KEYUP_MSGS:
-            if f3_down:
-                f3_down = False
+            if repeat_down:
+                repeat_down = False
                 listener.suppress_event()
         elif msg in KEYDOWN_MSGS:
-            if f3_down or held_vk is not None:  # auto-repeat, or mid-selection
+            if repeat_down or held_vk is not None:  # auto-repeat, or mid-selection
                 listener.suppress_event()
             elif mode_enabled("shot"):
-                f3_down = True
+                repeat_down = True
                 events.put(("repeat",))
                 listener.suppress_event()
     elif vk == VK_ESCAPE and held_vk is not None and msg in KEYDOWN_MSGS:
@@ -152,10 +162,10 @@ def keyboard_filter(msg, data):
     return True
 
 
-# ------------------------------ screenshot (F1) -----------------------------
+# ------------------------------ screenshot ----------------------------------
 def save_screenshot(left, top, width, height, preview=False, captured_image=None):
     """Capture, save to SAVE_DIR and copy to the clipboard.
-    preview=True (F1 only) also shows the Snipping Tool-style popup."""
+    preview=True also shows the Snipping Tool-style popup."""
     try:
         os.makedirs(SAVE_DIR, exist_ok=True)
         img = captured_image if captured_image is not None else grab_image(left, top, width, height)
@@ -242,9 +252,13 @@ def flash_region(root, left, top, width, height):
 
 
 def repeat_last_screenshot(root):
-    """F3: re-take the previous F1 screenshot area (same position and size)."""
+    """Re-take the previous screenshot area (same position and size)."""
     if last_shot_region is None:
-        notify("ScreenOCR", "No previous screenshot area yet. Take one with F1 first.")
+        notify(
+            "ScreenOCR",
+            f"No previous screenshot area yet. Take one with "
+            f"{SHORTCUTS['capture_screenshot']} first."
+        )
         return
     flash_region(root, *last_shot_region)
     save_screenshot(*last_shot_region)
@@ -299,6 +313,7 @@ class PreviewToast:
         self._press_active = False
         self._press_x = 0
         self._moved = False
+        self.timeout_id = None
 
         thumb = img.copy().convert("RGB")
         thumb.thumbnail(self.THUMB, Image.LANCZOS)
@@ -321,6 +336,21 @@ class PreviewToast:
         close.bind("<Button-1>", lambda e: self.dismiss())
         close.bind("<Enter>", lambda e: close.config(fg="white", bg="#c42b1c"))
         close.bind("<Leave>", lambda e: close.config(fg="#9aa3b2", bg=bg))
+        folder = tk.Canvas(
+            header, width=22, height=22, bg=bg, highlightthickness=0,
+            cursor="hand2"
+        )
+        folder.pack(side="right", padx=(0, 4))
+        folder.create_polygon(
+            3, 6, 9, 6, 11, 8, 19, 8, 19, 17, 3, 17,
+            fill="#d9a441", outline="#f0c66c", width=1
+        )
+        folder.create_rectangle(
+            3, 9, 19, 17, fill="#d9a441", outline="#f0c66c", width=1
+        )
+        folder.bind("<Button-1>", self.open_folder)
+        folder.bind("<Enter>", lambda e: folder.configure(bg="#2a303c"))
+        folder.bind("<Leave>", lambda e: folder.configure(bg=bg))
 
         pic = tk.Label(card, image=self.photo, bg=bg, cursor="hand2")
         pic.pack(padx=10)
@@ -348,6 +378,8 @@ class PreviewToast:
             widget.bind("<ButtonPress-1>", self._press)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._release)
+        timeout_ms = EDITOR_PREFERENCES["notification_duration_seconds"] * 1000
+        self.timeout_id = self.win.after(timeout_ms, self._on_timeout)
 
         self._slide(start_x, self.x)
 
@@ -396,11 +428,31 @@ class PreviewToast:
         if not self._moved:
             self.open_editor()
 
+    def _on_timeout(self):
+        self.timeout_id = None
+        self.dismiss()
+
+    def open_folder(self, _event=None):
+        try:
+            os.startfile(os.path.dirname(os.path.abspath(self.path)))
+        except OSError as exc:
+            print(f"Could not open screenshot folder: {exc!r}")
+        return "break"
+
+    def _cancel_timeout(self):
+        if self.timeout_id is not None:
+            try:
+                self.win.after_cancel(self.timeout_id)
+            except tk.TclError:
+                pass
+            self.timeout_id = None
+
     # --- closing ---
     def dismiss(self):
         """Slide to the edge of this monitor, then close without entering another."""
         if self.closed:
             return
+        self._cancel_timeout()
         self.closed = True
         self._press_active = False
         try:
@@ -414,6 +466,7 @@ class PreviewToast:
 
     def destroy(self):
         global current_toast
+        self._cancel_timeout()
         self.closed = True
         try:
             self.win.destroy()
@@ -687,12 +740,22 @@ def main():
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
-            lambda item: "Pause Screenshot (F1, F3)" if shot_enabled else "Resume Screenshot (F1, F3)",
+            lambda item: (
+                f"Pause Screenshot ({SHORTCUTS['capture_screenshot']}, "
+                f"{SHORTCUTS['repeat_screenshot']})"
+                if shot_enabled else
+                f"Resume Screenshot ({SHORTCUTS['capture_screenshot']}, "
+                f"{SHORTCUTS['repeat_screenshot']})"
+            ),
             on_toggle_shot,
             enabled=lambda item: not all_paused,
         ),
         pystray.MenuItem(
-            lambda item: "Pause Screenshot OCR (F2)" if ocr_enabled else "Resume Screenshot OCR (F2)",
+            lambda item: (
+                f"Pause Screenshot OCR ({SHORTCUTS['capture_ocr']})"
+                if ocr_enabled else
+                f"Resume Screenshot OCR ({SHORTCUTS['capture_ocr']})"
+            ),
             on_toggle_ocr,
             enabled=lambda item: not all_paused,
         ),
@@ -727,7 +790,12 @@ def main():
             pass
         root.after(15, poll)
 
-    print("ScreenOCR running (see tray icon). F1 = screenshot, F2 = copy text (hold, move mouse, release), F3 = repeat last screenshot area.")
+    print(
+        "ScreenOCR running (see tray icon). "
+        f"{SHORTCUTS['capture_screenshot']} = screenshot, "
+        f"{SHORTCUTS['capture_ocr']} = copy text (hold, move mouse, release), "
+        f"{SHORTCUTS['repeat_screenshot']} = repeat last screenshot area."
+    )
     root.after(15, poll)
     try:
         root.mainloop()
