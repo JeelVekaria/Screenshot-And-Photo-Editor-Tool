@@ -524,16 +524,27 @@ class ImageEditor:
     """Small annotation editor. Every change is copied to the clipboard automatically."""
 
     TOOLS = [
-        ("pen", "Pen", "✎", "P"),
-        ("highlighter", "Highlighter", "▰", "H"),
-        ("line", "Line", "／", "L"),
-        ("arrow", "Arrow", "➜", "A"),
-        ("rect", "Rectangle", "⬜", "R"),
-        ("ellipse", "Ellipse", "◯", "O"),
-        ("text", "Text", "T", "T"),
-        ("eraser", "Eraser", "⌫", "E"),
-        ("crop", "Crop", "⌗", "X"),
+        ("pen", "Pen", "P"),
+        ("highlighter", "Highlighter", "H"),
+        ("line", "Line", "L"),
+        ("arrow", "Arrow", "A"),
+        ("rect", "Rectangle", "R"),
+        ("ellipse", "Ellipse", "O"),
+        ("text", "Text", "T"),
+        ("eraser", "Eraser", "E"),
+        ("crop", "Crop", "X"),
     ]
+    TOOL_ICONS = {
+        "pen": "Toolbar_Pencil.png",
+        "highlighter": "Toolbar_Highlighter.png",
+        "line": "Toolbar_Line.png",
+        "arrow": "Toolbar_Arrow.png",
+        "rect": "Toolbar_Square.png",
+        "ellipse": "Toolbar_Circle.png",
+        "text": "Toolbar_Text.png",
+        "eraser": "Toolbar_Eraser.png",
+        "crop": "Toolbar_Crop.png",
+    }
     COLORS = ["#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#000000", "#ffffff"]
     DEFAULT_COLOR = "#e53935"
     HIGHLIGHT_COLOR = "#fdd835"
@@ -638,12 +649,25 @@ class ImageEditor:
         tools_frame = tk.Frame(bar, bg="#1c212b", padx=3, pady=3)
         tools_frame.pack(side="left")
         self.tool_buttons = {}
+        self.tool_icon_images = {}
+        icon_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "assets", "icons"
+        )
+        for key, filename in self.TOOL_ICONS.items():
+            with Image.open(os.path.join(icon_dir, filename)) as source:
+                image = source.convert("RGBA")
+            image.thumbnail((24, 24), Image.Resampling.LANCZOS)
+            self.tool_icon_images[key] = ImageTk.PhotoImage(image, master=win)
+        icon_button_style = {
+            key: value for key, value in tool_style.items()
+            if key not in ("width", "height")
+        }
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
-        for key, label, glyph, shortcut in self.TOOLS:
+        for key, label, shortcut in self.TOOLS:
             btn = tk.Button(
-                tools_frame, text=glyph, command=lambda k=key: self.tool.set(k),
-                **tool_style
+                tools_frame, image=self.tool_icon_images[key],
+                command=lambda k=key: self.tool.set(k), **icon_button_style
             )
             btn.pack(side="left", padx=2)
             self.tool_buttons[key] = btn
@@ -867,7 +891,7 @@ class ImageEditor:
         win.bind("<Escape>", self.close_and_copy)
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
-        for key, label, glyph, shortcut in self.TOOLS:
+        for key, label, shortcut in self.TOOLS:
             win.bind(f"<KeyPress-{shortcut.lower()}>", lambda e, k=key: self.select_tool(k))
         # Number keys 1-9 set the stroke size directly (in pixels).
         for size in range(1, 10):
