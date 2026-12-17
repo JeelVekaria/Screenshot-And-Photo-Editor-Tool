@@ -1,6 +1,24 @@
 # ScreenOCR Screenshot Tool
 
-A Windows system-tray app for taking screenshots, reading text from the screen, and annotating images.
+A Windows system-tray app for taking screenshots, reading text from the screen, and annotating images. 
+
+Use of Copilot was involved before pushing out commits.
+
+## Motivation
+
+I wanted a screenshotting tool that's more personalized and customizable. Windows' built-in screenshot tool (Win + Shift + S) is simple but lacks several useful features, often requiring external tools to fill the gaps. My screenshot tool addresses these limitations by introducing features such as:
+- Adding text on screenshot
+- Extracting text from screenshot
+- Rotating screenshots
+- Cropping to specific dimensions
+- Pin windows on top
+- Borderless window
+- Recapture screenshot from same position as previous screenshot
+- Single key activation, F1 (can remap to other keys)
+- Remap shortcuts and activation keys
+- Minimal delay between key activation and screenshot taking place
+- Display screenshot resolution
+- Very customizable, can show/hide tools & remap keys
 
 ## Video demos
 
