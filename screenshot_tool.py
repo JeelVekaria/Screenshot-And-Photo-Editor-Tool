@@ -669,6 +669,11 @@ class ImageEditor:
             key: value for key, value in tool_style.items()
             if key not in ("width", "height")
         }
+        icon_button_style.update(
+            highlightthickness=2,
+            highlightbackground="#1c212b",
+            highlightcolor="#1c212b",
+        )
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
         for key, label, shortcut in self.TOOLS:
@@ -1029,6 +1034,8 @@ class ImageEditor:
                 bg="#4f7cff" if active else "#1c212b",
                 fg="#ffffff" if active else "#e8eaf0",
                 activebackground="#3d63d6" if active else "#2a3140",
+                highlightbackground="#8fa8ff" if active else "#1c212b",
+                highlightcolor="#8fa8ff" if active else "#1c212b",
                 relief="flat"
             )
 
@@ -1579,20 +1586,11 @@ class ImageEditor:
             return
 
         self.canvas.delete("tmp")
-        x0, y0 = self._to_canvas(self.drag_start)
-        x1, y1 = self._to_canvas(p)
-        width = max(1, t * s)
-        if tool == "line":
-            self.canvas.create_line(x0, y0, x1, y1, fill=self.color, width=width, capstyle="round", tags="tmp")
-        elif tool == "arrow":
-            self.canvas.create_line(
-                x0, y0, x1, y1, fill=self.color, width=width, arrow="last", capstyle="round", tags="tmp"
-            )
-        elif tool == "rect":
-            self.canvas.create_rectangle(x0, y0, x1, y1, outline=self.color, width=width, tags="tmp")
-        elif tool == "ellipse":
-            self.canvas.create_oval(x0, y0, x1, y1, outline=self.color, width=width, tags="tmp")
+        if tool in ("line", "arrow", "rect", "ellipse"):
+            self._draw_shape_preview(tool, [self.drag_start, p])
         elif tool == "crop":
+            x0, y0 = self._to_canvas(self.drag_start)
+            x1, y1 = self._to_canvas(p)
             self.crop_preview_size = self._crop_size(self.drag_start, p)
             self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=2, tags="tmp")
             self._update_resolution_display()
@@ -2208,12 +2206,12 @@ class ImageEditor:
 
     # --------------------------- drawing ----------------------------
     def _paint(self, bbox, rgb, alpha, draw_fn):
-        """Draw a shape as an anti-aliased mask inside bbox and paint rgb through it."""
+        """Create an anti-aliased shape layer inside bbox."""
         W, H = self.base.size
         l, t, r, b = bbox
         l, t, r, b = max(0, l), max(0, t), min(W, r), min(H, b)
         if r <= l or b <= t:
-            return
+            return None, (l, t)
         w, h = r - l, b - t
         area = w * h
         ss = 3 if area <= 1_500_000 else 2 if area <= 6_000_000 else 1  # supersampling
@@ -2226,7 +2224,59 @@ class ImageEditor:
             mask = mask.point(lambda v: v * alpha // 255)
         layer = Image.new("RGBA", (w, h), tuple(rgb) + (0,))
         layer.putalpha(mask)
-        self._add_annotation(layer, (l, t))
+        return layer, (l, t)
+
+    def _draw_shape_preview(self, tool, pts):
+        rgb = hex_to_rgb(self.color)
+        layer, position = self._make_shape_layer(tool, pts, rgb)
+        if layer is None:
+            return
+        preview_size = (
+            max(1, int(round(layer.width * self.scale))),
+            max(1, int(round(layer.height * self.scale))),
+        )
+        if preview_size != layer.size:
+            layer = layer.resize(preview_size, Image.Resampling.BICUBIC)
+        self.tmp_shape_photo = ImageTk.PhotoImage(layer, master=self.win)
+        x, y = self._to_canvas(position)
+        self.canvas.create_image(
+            x, y, image=self.tmp_shape_photo, anchor="nw", tags="tmp"
+        )
+
+    def _make_shape_layer(self, tool, pts, rgb=None):
+        t = self.thickness.get()
+        if tool == "highlighter":
+            width, alpha = t * self.HIGHLIGHT_FACTOR, self.HIGHLIGHT_ALPHA
+        else:
+            width, alpha = t, 255
+        if rgb is None:
+            rgb = hex_to_rgb(self.color)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        pad = int(width * (4 if tool == "arrow" else 1)) + 6
+        bbox = (
+            int(min(xs)) - pad, int(min(ys)) - pad,
+            int(max(xs)) + pad + 1, int(max(ys)) + pad + 1
+        )
+
+        def draw(d, tx, ss):
+            ww = max(1, int(round(width * ss)))
+            P = [tx(p) for p in pts]
+            if tool in ("pen", "highlighter", "eraser"):
+                self._stroke(d, P, ww)
+            elif tool == "line":
+                self._stroke(d, [P[0], P[-1]], ww)
+            elif tool == "arrow":
+                self._arrow(d, P[0], P[-1], ww)
+            elif tool in ("rect", "ellipse"):
+                (x0, y0), (x1, y1) = P[0], P[-1]
+                box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                if tool == "rect":
+                    d.rectangle(box, outline=255, width=ww)
+                else:
+                    d.ellipse(box, outline=255, width=ww)
+
+        return self._paint(bbox, rgb, alpha, draw)
 
     @staticmethod
     def _stroke(d, P, ww):
@@ -2260,35 +2310,9 @@ class ImageEditor:
         if tool == "eraser":
             self.erase_shape(pts)
             return
-        t = self.thickness.get()
-        rgb = hex_to_rgb(self.color)
-        if tool == "highlighter":
-            width, alpha = t * self.HIGHLIGHT_FACTOR, self.HIGHLIGHT_ALPHA
-        else:
-            width, alpha = t, 255
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        pad = int(width * (4 if tool == "arrow" else 1)) + 6
-        bbox = (int(min(xs)) - pad, int(min(ys)) - pad, int(max(xs)) + pad + 1, int(max(ys)) + pad + 1)
-
-        def draw(d, tx, ss):
-            ww = max(1, int(round(width * ss)))
-            P = [tx(p) for p in pts]
-            if tool in ("pen", "highlighter", "eraser"):
-                self._stroke(d, P, ww)
-            elif tool == "line":
-                self._stroke(d, [P[0], P[-1]], ww)
-            elif tool == "arrow":
-                self._arrow(d, P[0], P[-1], ww)
-            elif tool in ("rect", "ellipse"):
-                (x0, y0), (x1, y1) = P[0], P[-1]
-                box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-                if tool == "rect":
-                    d.rectangle(box, outline=255, width=ww)
-                else:
-                    d.ellipse(box, outline=255, width=ww)
-
-        self._paint(bbox, rgb, alpha, draw)
+        layer, position = self._make_shape_layer(tool, pts)
+        if layer is not None:
+            self._add_annotation(layer, position)
 
     def erase_shape(self, pts):
         """Restore original screenshot pixels along a round-capped eraser stroke."""
