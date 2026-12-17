@@ -1,4 +1,4 @@
-# ScreenOCR Screenshot Tool
+# Screenshot + Photo Editor Tool
 
 A Windows system-tray app for taking screenshots, reading text from the screen, and annotating images. 
 
