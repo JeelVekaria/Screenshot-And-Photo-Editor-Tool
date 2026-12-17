@@ -546,6 +546,10 @@ class ImageEditor:
         "crop": "Toolbar_Crop.png",
     }
     COLORS = ["#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa", "#000000", "#ffffff"]
+    TEXT_COLORS = [
+        "#000000", "#ffffff", "#9e9e9e", "#e53935", "#fb8c00",
+        "#fdd835", "#43a047", "#1e88e5", "#8e24aa",
+    ]
     DEFAULT_COLOR = "#e53935"
     HIGHLIGHT_COLOR = "#fdd835"
     HIGHLIGHT_FACTOR = 4    # the highlighter is this many times thicker than the pen
@@ -585,15 +589,16 @@ class ImageEditor:
         self.shift_line = False
         self.cursor_preview_pos = None
         self.crop_box = None
+        self.crop_preview_size = None
+        self.crop_return_tool = "pen"
         self.copy_job = None
         self.resize_job = None
         self.zoom_animation_job = None
         self.glass_background_cache = {}
         self.pan_last = None
-        self.text_color = "#ffffff"
-        self.text_background_color = "#0f1218"
+        self.text_color = "#000000"
+        self.text_background_color = None
         self.text_font_size = 18
-        self.text_background_enabled = False
         self.text_edit = None
 
         self.win = tk.Toplevel(root)
@@ -609,7 +614,6 @@ class ImageEditor:
         self.tool = tk.StringVar(master=self.win, value="pen")
         self.thickness = tk.IntVar(master=self.win, value=4)
         self.status_var = tk.StringVar(master=self.win, value="")
-        self._text_bg_var = tk.BooleanVar(master=self.win, value=self.text_background_enabled)
         self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
         self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=SHOW_STROKE_OVERLAY)
         self._build_ui()
@@ -653,6 +657,9 @@ class ImageEditor:
         icon_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "assets", "icons"
         )
+        with Image.open(os.path.join(icon_dir, "Toolbar_SliderCircle.png")) as source:
+            slider_thumb = source.convert("RGBA")
+        self.stroke_slider_thumb = ImageTk.PhotoImage(slider_thumb, master=win)
         for key, filename in self.TOOL_ICONS.items():
             with Image.open(os.path.join(icon_dir, filename)) as source:
                 image = source.convert("RGBA")
@@ -667,19 +674,13 @@ class ImageEditor:
         for key, label, shortcut in self.TOOLS:
             btn = tk.Button(
                 tools_frame, image=self.tool_icon_images[key],
-                command=lambda k=key: self.tool.set(k), **icon_button_style
+                command=lambda k=key: self.select_tool(k), **icon_button_style
             )
             btn.pack(side="left", padx=2)
             self.tool_buttons[key] = btn
             btn.bind("<Enter>", lambda e, k=key, b=btn: self.tool.get() != k and b.configure(bg="#2a3140"), add="+")
             btn.bind("<Leave>", lambda e: self._update_tool_buttons(), add="+")
             ToolTip(btn, f"{label}  ·  {shortcut}")
-        self.apply_crop_btn = tk.Button(
-            tools_frame, text="✓", command=self.apply_crop,
-            state="disabled", **button_style
-        )
-        self.apply_crop_btn.pack(side="left", padx=(5, 2))
-        ToolTip(self.apply_crop_btn, "Apply crop  ·  Enter")
         separator(bar)
 
         # Color swatches remain individually visible.
@@ -699,35 +700,43 @@ class ImageEditor:
         more_btn = tk.Button(colors_frame, text="＋", command=self.choose_color, **button_style)
         more_btn.pack(side="left", padx=(4, 2))
         ToolTip(more_btn, "Choose custom color")
-        separator(bar)
 
-        # Larger custom slider with a circular thumb and live size tooltip.
-        stroke_frame = tk.Frame(bar, bg="#11141a")
+        self.stroke_controls_section = tk.Frame(bar, bg="#11141a")
+        self.stroke_controls_section.pack(side="left")
+        separator(self.stroke_controls_section)
+        stroke_frame = tk.Frame(self.stroke_controls_section, bg="#11141a")
         stroke_frame.pack(side="left")
         tk.Label(
             stroke_frame, text="Stroke", bg="#11141a", fg="#9aa3b2",
             font=("Segoe UI", 9)
         ).pack(side="left", padx=(0, 5))
+        stroke_slider_frame = tk.Frame(stroke_frame, bg="#11141a")
+        stroke_slider_frame.pack(side="left")
         self.thickness_scale = tk.Canvas(
-            stroke_frame, width=190, height=34, bg="#11141a",
+            stroke_slider_frame, width=190, height=34, bg="#11141a",
             highlightthickness=0, cursor="hand2"
         )
-        self.thickness_scale.pack(side="left")
+        self.thickness_scale.pack(side="top")
         self.thickness_scale.bind("<Button-1>", self._stroke_slider_click)
         self.thickness_scale.bind("<B1-Motion>", self._stroke_slider_click)
         self.thickness_scale.bind("<Motion>", self._stroke_slider_hover)
         self.stroke_tip = ToolTip(self.thickness_scale, f"Stroke size: {self.thickness.get()} px")
+        tk.Label(
+            stroke_slider_frame, text="Shift + Scroll controls slider",
+            bg="#11141a", fg="#737d8b", font=("Segoe UI", 8), anchor="center"
+        ).pack(side="top", fill="x")
         self.stroke_preview = tk.Canvas(
             stroke_frame, width=28, height=26, bg="#11141a",
             highlightthickness=0
         )
         self.stroke_preview.pack(side="left", padx=(2, 5))
-        separator(bar)
+        separator(self.stroke_controls_section)
 
         # Eraser is a normal one-click tool and shares the Stroke size slider.
 
         # Window mode stays visible; editing/history actions live in the overflow menu.
         actions = tk.Frame(bar, bg="#11141a")
+        self.actions_frame = actions
         actions.pack(side="left")
 
         self.float_btn = tk.Button(
@@ -770,7 +779,7 @@ class ImageEditor:
         self._update_thickness_preview()
 
         self.text_options_panel = tk.Frame(
-            content, bg="#11141a", width=208, padx=14, pady=16
+            content, bg="#11141a", width=104, padx=8, pady=12
         )
         self.text_options_panel.pack_propagate(False)
         tk.Label(
@@ -795,71 +804,116 @@ class ImageEditor:
         text_size.bind("<Return>", self._apply_text_size_entry)
         text_size.bind("<FocusOut>", self._apply_text_size_entry)
 
-        def add_text_color_control(label, color, command):
+        no_background_image = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        ImageDraw.Draw(no_background_image).line(
+            (1, 15, 15, 1), fill="#e53935", width=2
+        )
+        self.no_background_icon = ImageTk.PhotoImage(
+            no_background_image, master=win
+        )
+        no_background_selected_image = no_background_image.copy()
+        ImageDraw.Draw(no_background_selected_image).rectangle(
+            (1, 1, 14, 14), outline="#8fa8ff", width=2
+        )
+        self.no_background_selected_icon = ImageTk.PhotoImage(
+            no_background_selected_image, master=win
+        )
+        self.color_swatch_image = ImageTk.PhotoImage(
+            Image.new("RGBA", (16, 16), (0, 0, 0, 0)), master=win
+        )
+        selected_swatch_image = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        ImageDraw.Draw(selected_swatch_image).rectangle(
+            (1, 1, 14, 14), outline="#8fa8ff", width=2
+        )
+        self.selected_color_swatch_image = ImageTk.PhotoImage(
+            selected_swatch_image, master=win
+        )
+
+        def add_color_palette(label, colors, on_select):
             tk.Label(
                 self.text_options_panel, text=label, bg="#11141a",
-                fg="#9aa3b2", font=("Segoe UI", 9), anchor="w"
+                fg="#9aa3b2", font=("Segoe UI", 9), anchor="w",
+                wraplength=80, justify="left"
             ).pack(fill="x", pady=(0, 5))
-            row = tk.Frame(self.text_options_panel, bg="#11141a")
-            row.pack(fill="x", pady=(0, 14))
-            swatch = tk.Label(
-                row, bg=color, width=3, height=1,
-                highlightthickness=1, highlightbackground="#4b5363"
-            )
-            swatch.pack(side="left", padx=(0, 8))
-            tk.Button(
-                row, text="Choose…", command=command,
-                bg="#1c212b", fg="#e8eaf0", activebackground="#2a3140",
-                activeforeground="#ffffff", relief="flat", bd=0,
-                padx=8, pady=4, cursor="hand2"
-            ).pack(side="left", fill="x", expand=True)
-            return swatch
+            palette = tk.Frame(self.text_options_panel, bg="#11141a")
+            palette.pack(fill="x", pady=(0, 12))
+            buttons = {}
+            for index, color in enumerate(colors):
+                column = index % 3
+                if column == 0:
+                    row = tk.Frame(palette, bg="#11141a")
+                    row.pack(fill="x", pady=1)
+                    for column_index in range(3):
+                        row.grid_columnconfigure(
+                            column_index, weight=1, uniform="palette"
+                        )
+                options = {
+                    "text": "",
+                    "image": self.color_swatch_image,
+                    "command": lambda value=color: on_select(value),
+                    "width": 20,
+                    "height": 20,
+                    "bd": 0,
+                    "relief": "flat",
+                    "padx": 0,
+                    "pady": 0,
+                    "cursor": "hand2",
+                    "highlightthickness": 1,
+                    "highlightbackground": "#4b5363",
+                    "highlightcolor": "#4b5363",
+                }
+                if color is None:
+                    options.update(
+                        image=self.no_background_icon,
+                        bg="#1c212b",
+                        activebackground="#2a3140",
+                    )
+                else:
+                    options.update(bg=color, activebackground=color)
+                button = tk.Button(row, **options)
+                button.grid(row=0, column=column, padx=2)
+                buttons[color] = button
+            return buttons
 
-        self.text_color_swatch = add_text_color_control(
-            "Text color", self.text_color, self._choose_text_color
+        self.text_color_buttons = add_color_palette(
+            "Text color", self.TEXT_COLORS, self._set_text_color
         )
-        text_color_presets = tk.Frame(self.text_options_panel, bg="#11141a")
-        text_color_presets.pack(fill="x", pady=(0, 14))
-        for label, color, foreground, padding in (
-            ("White", "#ffffff", "#11141a", (0, 6)),
-            ("Black", "#000000", "#ffffff", 0),
-        ):
-            tk.Button(
-                text_color_presets, text=label,
-                command=lambda value=color: self._set_text_color(value),
-                bg=color, fg=foreground, activebackground=color,
-                activeforeground=foreground, relief="flat", bd=0,
-                padx=8, pady=5, cursor="hand2",
-                highlightthickness=1, highlightbackground="#4b5363"
-            ).pack(side="left", fill="x", expand=True, padx=padding)
-        tk.Checkbutton(
-            self.text_options_panel, text="Background fill",
-            variable=self._text_bg_var, command=self._toggle_text_background,
-            bg="#11141a", fg="#e8eaf0", activebackground="#11141a",
-            activeforeground="#ffffff", selectcolor="#1c212b",
-            font=("Segoe UI", 9), anchor="w", padx=0
-        ).pack(fill="x", pady=(0, 12))
-        self.text_background_swatch = add_text_color_control(
-            "Background color", self.text_background_color,
-            self._choose_text_background
+        self.text_background_buttons = add_color_palette(
+            "Background color", [None] + self.TEXT_COLORS[:8],
+            self._set_text_background_color
         )
-        background_color_presets = tk.Frame(self.text_options_panel, bg="#11141a")
-        background_color_presets.pack(fill="x", pady=(0, 14))
-        self.text_background_preset_buttons = []
-        for label, color, foreground, padding in (
-            ("White", "#ffffff", "#11141a", (0, 6)),
-            ("Black", "#000000", "#ffffff", 0),
-        ):
-            button = tk.Button(
-                background_color_presets, text=label,
-                command=lambda value=color: self._set_text_background_color(value),
-                bg=color, fg=foreground, activebackground=color,
-                activeforeground=foreground, relief="flat", bd=0,
-                padx=8, pady=5, cursor="hand2", state=tk.DISABLED,
-                highlightthickness=1, highlightbackground="#4b5363"
-            )
-            button.pack(side="left", fill="x", expand=True, padx=padding)
-            self.text_background_preset_buttons.append(button)
+        self._update_text_palette_buttons()
+
+        self.crop_options_panel = tk.Frame(
+            content, bg="#11141a", width=208, padx=14, pady=16
+        )
+        self.crop_options_panel.pack_propagate(False)
+        tk.Label(
+            self.crop_options_panel, text="Crop", bg="#11141a",
+            fg="#8fa8ff", font=("Segoe UI", 9, "bold"), anchor="w"
+        ).pack(fill="x", pady=(0, 10))
+        tk.Frame(self.crop_options_panel, bg="#2a303c", height=1).pack(
+            fill="x", pady=(0, 12)
+        )
+        tk.Label(
+            self.crop_options_panel, text="Select an area to crop",
+            bg="#11141a", fg="#9aa3b2", font=("Segoe UI", 9),
+            anchor="w", wraplength=176, justify="left"
+        ).pack(fill="x", pady=(0, 14))
+        self.crop_apply_btn = tk.Button(
+            self.crop_options_panel, text="Apply", command=self.apply_crop,
+            state=tk.DISABLED, bg="#4f7cff", fg="#ffffff",
+            activebackground="#3d63d6", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=8, pady=7, cursor="hand2"
+        )
+        self.crop_apply_btn.pack(fill="x", pady=(0, 8))
+        self.crop_cancel_btn = tk.Button(
+            self.crop_options_panel, text="Cancel",
+            command=self._cancel_crop_and_exit, bg="#1c212b", fg="#e8eaf0",
+            activebackground="#2a3140", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=8, pady=7, cursor="hand2"
+        )
+        self.crop_cancel_btn.pack(fill="x")
 
         self.canvas = tk.Canvas(
             content, bg="#0f1218", highlightthickness=0, cursor="crosshair"
@@ -963,6 +1017,8 @@ class ImageEditor:
         )
 
     def select_tool(self, key):
+        if key == "crop" and self.tool.get() != "crop":
+            self.crop_return_tool = self.tool.get()
         self.tool.set(key)
         return "break"
 
@@ -1012,8 +1068,7 @@ class ImageEditor:
         ratio = (self.thickness.get() - 1) / 39
         knob_x = x0 + ratio * (x1 - x0)
         c.create_line(x0, y, knob_x, y, fill="#4f7cff", width=6, capstyle="round")
-        c.create_oval(knob_x - 9, y - 9, knob_x + 9, y + 9,
-                      fill="#ffffff", outline="#8fa8ff", width=2)
+        c.create_image(knob_x, y, image=self.stroke_slider_thumb)
 
     def set_stroke_size(self, size):
         """Set stroke thickness directly from the 1-9 keyboard shortcuts."""
@@ -1036,6 +1091,7 @@ class ImageEditor:
 
     def toggle_borderless(self):
         self.borderless_mode = not self.borderless_mode
+        self._update_resolution_display()
         self.win.overrideredirect(self.borderless_mode)
         self.win.attributes("-topmost", self.borderless_mode)
         self.float_btn.configure(
@@ -1248,17 +1304,30 @@ class ImageEditor:
             self._commit_live_text()
         self.cancel_crop()
         self._update_tool_buttons()
-        if self.tool.get() == "text":
+        active_tool = self.tool.get()
+        if active_tool in ("text", "crop"):
+            self.stroke_controls_section.pack_forget()
+        else:
+            self.stroke_controls_section.pack(side="left", before=self.actions_frame)
+        if active_tool == "text":
+            self.crop_options_panel.place_forget()
             if not self.text_options_panel.winfo_manager():
                 self.text_options_panel.place(x=0, y=0, relheight=1)
                 self.text_options_panel.lift()
+        elif active_tool == "crop":
+            self.text_options_panel.place_forget()
+            if not self.crop_options_panel.winfo_manager():
+                self.crop_options_panel.place(x=0, y=0, relheight=1)
+            self.crop_options_panel.lift()
         else:
             self.text_options_panel.place_forget()
+            self.crop_options_panel.place_forget()
         if not self.color_touched:  # yellow for the highlighter, red otherwise
             self._apply_color(self.HIGHLIGHT_COLOR if self.tool.get() == "highlighter" else self.DEFAULT_COLOR)
         if hasattr(self, "canvas"):
             self._draw_stroke_overlay()
             self._draw_cursor_stroke_preview()
+            self._update_resolution_display()
 
     def _apply_color(self, c):
         self.color = c
@@ -1344,6 +1413,23 @@ class ImageEditor:
         self._draw_cursor_stroke_preview()
         if self.text_edit is not None:
             self._update_live_text()
+        self._update_resolution_display()
+
+    def _update_resolution_display(self):
+        self.canvas.delete("resolution")
+        if self.borderless_mode:
+            return
+        width, height = self.crop_preview_size or self.base.size
+        x = 6
+        if self.tool.get() == "text":
+            x = self.text_options_panel.winfo_reqwidth() + 8
+        elif self.tool.get() == "crop":
+            x = self.crop_options_panel.winfo_reqwidth() + 8
+        self.canvas.create_text(
+            x, max(0, self.canvas.winfo_height() - 5),
+            text=f"{width}x{height}", anchor="sw", fill="#737d8b",
+            font=("Segoe UI", 8), tags="resolution"
+        )
 
     @staticmethod
     def _make_glass_background(width, height):
@@ -1417,7 +1503,7 @@ class ImageEditor:
             # actual visible textbox rather than an approximate Tk font box.
             layer = self._make_text_layer(
                 edit["value"], self.text_font_size, self.text_color,
-                self.text_background_color if self._text_bg_var.get() else None
+                self.text_background_color
             )
             bx0, by0 = edit["canvas_x"] - 3, edit["canvas_y"] - 3
             bx1 = edit["canvas_x"] + layer.width * self.scale + 3
@@ -1507,7 +1593,9 @@ class ImageEditor:
         elif tool == "ellipse":
             self.canvas.create_oval(x0, y0, x1, y1, outline=self.color, width=width, tags="tmp")
         elif tool == "crop":
+            self.crop_preview_size = self._crop_size(self.drag_start, p)
             self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=2, tags="tmp")
+            self._update_resolution_display()
 
     def on_release(self, e):
         if self.text_edit is not None and self.text_edit.get("moving"):
@@ -1663,29 +1751,48 @@ class ImageEditor:
 
     def _set_text_color(self, color):
         self.text_color = color
-        self.text_color_swatch.configure(bg=color)
+        self._update_text_palette_buttons()
         self._update_live_text()
-
-    def _toggle_text_background(self):
-        state = tk.NORMAL if self._text_bg_var.get() else tk.DISABLED
-        for button in self.text_background_preset_buttons:
-            button.configure(state=state)
-        self._update_live_text()
-
-    def _choose_text_color(self):
-        chosen = colorchooser.askcolor(color=self.text_color, parent=self.win)[1]
-        if chosen:
-            self._set_text_color(chosen)
 
     def _set_text_background_color(self, color):
         self.text_background_color = color
-        self.text_background_swatch.configure(bg=color)
+        self._update_text_palette_buttons()
         self._update_live_text()
 
-    def _choose_text_background(self):
-        chosen = colorchooser.askcolor(color=self.text_background_color, parent=self.win)[1]
-        if chosen:
-            self._set_text_background_color(chosen)
+    def _update_text_palette_buttons(self):
+        for color, button in self.text_color_buttons.items():
+            selected = color.lower() == self.text_color.lower()
+            button.configure(
+                image=(
+                    self.selected_color_swatch_image
+                    if selected else self.color_swatch_image
+                ),
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#4b5363",
+                highlightcolor="#4b5363"
+            )
+        for color, button in self.text_background_buttons.items():
+            selected = color == self.text_background_color
+            if color is None:
+                image = (
+                    self.no_background_selected_icon
+                    if selected else self.no_background_icon
+                )
+            else:
+                image = (
+                    self.selected_color_swatch_image
+                    if selected else self.color_swatch_image
+                )
+            button.configure(
+                image=image,
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#4b5363",
+                highlightcolor="#4b5363"
+            )
 
     def _get_text_font(self, font_size):
         from PIL import ImageFont
@@ -1773,7 +1880,7 @@ class ImageEditor:
         selection = self._text_selection_range(edit)
         layer = self._make_text_layer(
             edit["value"], self.text_font_size, self.text_color,
-            self.text_background_color if self._text_bg_var.get() else None,
+            self.text_background_color,
             selection=selection
         )
         if self.scale != 1.0:
@@ -1799,7 +1906,7 @@ class ImageEditor:
         line_box = probe.textbbox((0, 0), "hp", font=font, anchor="ls")
         line_height = max(1, line_box[3] - line_box[1])
         margin = max(2, int(self.text_font_size) // 3)
-        has_background = self._text_bg_var.get()
+        has_background = self.text_background_color is not None
         pad_x = max(4, int(self.text_font_size) // 4) if has_background else 0
         pad_top = 3 if has_background else 0
         caret_x = x + ((pad_x + margin + prefix_width) * self.scale)
@@ -1826,8 +1933,10 @@ class ImageEditor:
         if not edit.get("floating"):
             return
         x, y = edit["canvas_x"], edit["canvas_y"]
-        layer = self._make_text_layer(edit["value"], self.text_font_size, self.text_color,
-                                      self.text_background_color if self._text_bg_var.get() else None)
+        layer = self._make_text_layer(
+            edit["value"], self.text_font_size, self.text_color,
+            self.text_background_color
+        )
         w, h = layer.width * self.scale, layer.height * self.scale
         edit["bounds"] = (x - 3, y - 3, x + w + 3, y + h + 3)
         edit["border_id"] = self.canvas.create_rectangle(*edit["bounds"], outline="#4f7cff", width=1,
@@ -2039,7 +2148,7 @@ class ImageEditor:
         # in the preview is also used for the final composite.
         self._render_text(
             value, edit["position"], self.text_font_size, self.text_color,
-            self.text_background_color if self._text_bg_var.get() else None
+            self.text_background_color
         )
         self.after_change()
         self.canvas.focus_set()
@@ -2226,16 +2335,27 @@ class ImageEditor:
         self.base.paste(original_patch, (l, t), mask)
 
     # ----------------------- crop / rotate / undo -------------------
+    @staticmethod
+    def _crop_bounds(p0, p1):
+        left, right = sorted((int(p0[0]), int(p1[0])))
+        top, bottom = sorted((int(p0[1]), int(p1[1])))
+        return left, top, right, bottom
+
+    def _crop_size(self, p0, p1):
+        left, top, right, bottom = self._crop_bounds(p0, p1)
+        return right - left, bottom - top
+
     def _set_crop_box(self, p0, p1):
-        l, r = sorted((p0[0], p1[0]))
-        t, b = sorted((p0[1], p1[1]))
+        l, t, r, b = self._crop_bounds(p0, p1)
         if r - l < 4 or b - t < 4:
             self.cancel_crop()
             return
-        self.crop_box = (int(l), int(t), int(r), int(b))
-        self.apply_crop_btn.config(state="normal")
+        self.crop_box = (l, t, r, b)
+        self.crop_preview_size = (r - l, b - t)
+        self.crop_apply_btn.configure(state=tk.NORMAL)
         self._draw_crop_box()
-        self.status("Press Enter or click 'Apply crop'  (Esc cancels)")
+        self._update_resolution_display()
+        self.status("Apply the crop or cancel to keep the full image")
 
     def _draw_crop_box(self):
         self.canvas.delete("crop")
@@ -2249,8 +2369,15 @@ class ImageEditor:
 
     def cancel_crop(self, event=None):
         self.crop_box = None
+        self.crop_preview_size = None
         self.canvas.delete("crop")
-        self.apply_crop_btn.config(state="disabled")
+        self.crop_apply_btn.configure(state=tk.DISABLED)
+        self._update_resolution_display()
+
+    def _cancel_crop_and_exit(self):
+        self.cancel_crop()
+        if self.tool.get() == "crop":
+            self.tool.set(self.crop_return_tool)
 
     def apply_crop(self, event=None):
         if not self.crop_box:
