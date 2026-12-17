@@ -4,23 +4,23 @@ A Windows system-tray app for taking screenshots, reading text from the screen, 
 
 ## Video demos
 
-### Screen capture and annotation
+### Screen capture and annotation (F1 key)
 
-Select an area of the screen, capture it, and open the editor to annotate the image.
+Select an area of the screen, capture it, and open the editor to annotate the image. 
 
-[Watch the demo](./docs/screenshot_demo.mp4)
+https://github.com/user-attachments/assets/ec6fffd2-a8b3-467d-9236-36c23aca9f80
 
-### Capture text with OCR
+### Capture text with OCR (F2 key)
 
-Select text on screen and copy the text recognized by Windows OCR.
+Select text on screen and copy the text recognized by Windows OCR. This does NOT save a screenshot, it simply copies the selected text to clipboard.
 
-[Watch the demo](./docs/screenshot_to_text.mp4)
+https://github.com/user-attachments/assets/28c6539e-81ff-4a36-8bae-65755d7b85e7
 
-### Repeat a capture with F3
+### Repeat a capture (F3 key)
 
-Take the previous screenshot again at the same screen location and size.
+Take the previous screenshot again at the same screen location and size from the last F1 key.
 
-[Watch the demo](./docs/screenshot_same_position_f3.mp4)
+https://github.com/user-attachments/assets/c0b7db11-7833-4092-b5c6-abddd8c3e942
 
 ## Quick start
 
