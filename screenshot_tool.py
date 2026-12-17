@@ -625,7 +625,8 @@ class ImageEditor:
     # ------------------------------ UI ------------------------------
     def _build_ui(self):
         win = self.win
-        bar = tk.Frame(win, bg="#11141a", padx=12, pady=9)
+        bar = tk.Frame(win, bg="#11141a", padx=12, pady=4, height=50)
+        bar.pack_propagate(False)
         self.toolbar = bar
         bar.pack(side="top", fill="x")
         content = tk.Frame(win, bg="#0f1218")
@@ -665,6 +666,10 @@ class ImageEditor:
                 image = source.convert("RGBA")
             image.thumbnail((24, 24), Image.Resampling.LANCZOS)
             self.tool_icon_images[key] = ImageTk.PhotoImage(image, master=win)
+        with Image.open(os.path.join(icon_dir, "Toolbar_PopOut.png")) as source:
+            popout_image = source.convert("RGBA")
+        popout_image.thumbnail((24, 24), Image.Resampling.LANCZOS)
+        self.popout_icon_image = ImageTk.PhotoImage(popout_image, master=win)
         icon_button_style = {
             key: value for key, value in tool_style.items()
             if key not in ("width", "height")
@@ -718,7 +723,7 @@ class ImageEditor:
         stroke_slider_frame = tk.Frame(stroke_frame, bg="#11141a")
         stroke_slider_frame.pack(side="left")
         self.thickness_scale = tk.Canvas(
-            stroke_slider_frame, width=190, height=34, bg="#11141a",
+            stroke_slider_frame, width=190, height=28, bg="#11141a",
             highlightthickness=0, cursor="hand2"
         )
         self.thickness_scale.pack(side="top")
@@ -745,8 +750,8 @@ class ImageEditor:
         actions.pack(side="left")
 
         self.float_btn = tk.Button(
-            actions, text="⬈", command=self.toggle_borderless,
-            **button_style
+            actions, image=self.popout_icon_image,
+            command=self.toggle_borderless, **icon_button_style
         )
         self.float_btn.pack(side="left", padx=(5, 2))
         ToolTip(self.float_btn, "Borderless window + pin on top")
@@ -946,6 +951,8 @@ class ImageEditor:
         win.bind("<Control-s>", self.save)
         win.bind("<KeyPress-c>", self.copy_to_clipboard)
         win.bind("<KeyPress-C>", self.copy_to_clipboard)
+        win.bind("<KeyPress-b>", self._toggle_borderless_shortcut)
+        win.bind("<KeyPress-B>", self._toggle_borderless_shortcut)
         win.bind("<Return>", self.apply_crop)
         win.bind("<Escape>", self.close_and_copy)
         win.bind("<Shift-KeyPress-e>", self.erase_annotation_at_cursor)
@@ -1070,7 +1077,7 @@ class ImageEditor:
     def _draw_stroke_slider(self):
         c = self.thickness_scale
         c.delete("all")
-        x0, x1, y = 12, 178, 17
+        x0, x1, y = 12, 178, 14
         c.create_line(x0, y, x1, y, fill="#2a303c", width=6, capstyle="round")
         ratio = (self.thickness.get() - 1) / 39
         knob_x = x0 + ratio * (x1 - x0)
@@ -1108,31 +1115,43 @@ class ImageEditor:
         if self.borderless_mode:
             self.win.minsize(100, 100)
             self.toolbar.pack_forget()
+            self.content.configure(
+                highlightthickness=1,
+                highlightbackground="#ffffff",
+                highlightcolor="#ffffff",
+            )
+            self._update_tool_sidebars()
             self.canvas.delete("stroke_overlay")
             self._show_corner_grips()
             self.status("Borderless + pinned · click image to restore")
         else:
             self.win.minsize(420, 420)
+            self.content.configure(highlightthickness=0)
             self._hide_corner_grips()
             self.toolbar.pack(side="top", fill="x", before=self.content)
+            self._update_tool_sidebars()
             self.status("Normal window restored")
             self.win.update_idletasks()
             self.win.lift()
             self._draw_stroke_overlay()
 
+    def _toggle_borderless_shortcut(self, event=None):
+        if self.text_edit is None:
+            self.toggle_borderless()
+        return "break"
+
     def _show_corner_grips(self):
         self._hide_corner_grips()
-        for corner in ("nw", "ne", "sw", "se"):
-            grip = tk.Frame(self.win, bg="#4b5363", width=15, height=15, cursor="fleur")
-            grip.place(
-                x=0 if "w" in corner else 1.0, y=0 if "n" in corner else 1.0,
-                anchor=corner, width=15, height=15, relx=0 if "w" in corner else 1,
-                rely=0 if "n" in corner else 1
-            )
-            grip.bind("<ButtonPress-1>", lambda e, c=corner: self._corner_press(e, c))
-            grip.bind("<B1-Motion>", self._corner_motion)
-            ToolTip(grip, "Drag to move · Shift+drag to resize")
-            self.corner_grips.append(grip)
+        grip = tk.Frame(
+            self.win, bg="#4b5363", width=15, height=15, cursor="fleur",
+            highlightthickness=1, highlightbackground="#ffffff",
+            highlightcolor="#ffffff"
+        )
+        grip.place(x=0, y=0, anchor="nw", width=15, height=15, relx=0, rely=0)
+        grip.bind("<ButtonPress-1>", lambda e: self._corner_press(e, "nw"))
+        grip.bind("<B1-Motion>", self._corner_motion)
+        ToolTip(grip, "Drag to move · Shift+drag to resize")
+        self.corner_grips.append(grip)
 
     def _hide_corner_grips(self):
         for grip in self.corner_grips:
@@ -1290,10 +1309,11 @@ class ImageEditor:
                     left + actual_dx, top + actual_dy,
                     right + actual_dx, bottom + actual_dy,
                 )
-            # Pan the screenshot and its annotations, but never the fixed
-            # frosted canvas backdrop. The background is tagged separately.
+            # Keep the canvas backdrop and resolution readout fixed while
+            # panning the image and its annotations.
             for item_id in self.canvas.find_all():
-                if "canvas_background" not in self.canvas.gettags(item_id):
+                tags = self.canvas.gettags(item_id)
+                if "canvas_background" not in tags and "resolution" not in tags:
                     self.canvas.move(item_id, actual_dx, actual_dy)
         return "break"
 
@@ -1316,25 +1336,26 @@ class ImageEditor:
             self.stroke_controls_section.pack_forget()
         else:
             self.stroke_controls_section.pack(side="left", before=self.actions_frame)
-        if active_tool == "text":
-            self.crop_options_panel.place_forget()
-            if not self.text_options_panel.winfo_manager():
-                self.text_options_panel.place(x=0, y=0, relheight=1)
-                self.text_options_panel.lift()
-        elif active_tool == "crop":
-            self.text_options_panel.place_forget()
-            if not self.crop_options_panel.winfo_manager():
-                self.crop_options_panel.place(x=0, y=0, relheight=1)
-            self.crop_options_panel.lift()
-        else:
-            self.text_options_panel.place_forget()
-            self.crop_options_panel.place_forget()
+        self._update_tool_sidebars()
         if not self.color_touched:  # yellow for the highlighter, red otherwise
-            self._apply_color(self.HIGHLIGHT_COLOR if self.tool.get() == "highlighter" else self.DEFAULT_COLOR)
+            self._apply_color(self.HIGHLIGHT_COLOR if active_tool == "highlighter" else self.DEFAULT_COLOR)
         if hasattr(self, "canvas"):
             self._draw_stroke_overlay()
             self._draw_cursor_stroke_preview()
             self._update_resolution_display()
+
+    def _update_tool_sidebars(self):
+        self.text_options_panel.place_forget()
+        self.crop_options_panel.place_forget()
+        if self.borderless_mode:
+            return
+        active_tool = self.tool.get()
+        if active_tool == "text":
+            self.text_options_panel.place(x=0, y=0, relheight=1)
+            self.text_options_panel.lift()
+        elif active_tool == "crop":
+            self.crop_options_panel.place(x=0, y=0, relheight=1)
+            self.crop_options_panel.lift()
 
     def _apply_color(self, c):
         self.color = c
@@ -1688,7 +1709,7 @@ class ImageEditor:
             ("View and navigation", [
                 ("Ctrl + mouse wheel", "Zoom in or out of the screenshot."),
                 ("Middle mouse drag", "Pan the screenshot around the editor. Up to 90% may move beyond the visible canvas, while at least 10% remains visible in each direction."),
-                ("Borderless / pin button (⬈)", "Toggle the borderless, always-on-top view. Use the corner grips to move the window; hold Shift while dragging a corner grip to resize it."),
+                ("Borderless / pin button (B)", "Press B to toggle the borderless, always-on-top view. Use the top-left grip to move the window; hold Shift while dragging it to resize."),
             ]),
             ("Editing and files", [
                 ("Text selection", "While editing text, use Shift + Left/Right/Up/Down, Ctrl + Shift + Left/Right, Shift + Home/End, or Ctrl + A. Text selection is keyboard-only."),
