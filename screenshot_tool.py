@@ -589,6 +589,7 @@ class ImageEditor:
         self.shift_line = False
         self.cursor_preview_pos = None
         self.crop_box = None
+        self.crop_canvas_box = None
         self.crop_preview_size = None
         self.crop_return_tool = "pen"
         self.copy_job = None
@@ -615,6 +616,14 @@ class ImageEditor:
         self.thickness = tk.IntVar(master=self.win, value=4)
         self.status_var = tk.StringVar(master=self.win, value="")
         self.text_size_var = tk.StringVar(master=self.win, value=str(self.text_font_size))
+        self.crop_width_var = tk.StringVar(
+            master=self.win, value=str(self.base.width)
+        )
+        self.crop_height_var = tk.StringVar(
+            master=self.win, value=str(self.base.height)
+        )
+        self.crop_x_var = tk.StringVar(master=self.win, value="0")
+        self.crop_y_var = tk.StringVar(master=self.win, value="0")
         self.show_stroke_overlay = tk.BooleanVar(master=self.win, value=SHOW_STROKE_OVERLAY)
         self._build_ui()
         # Use a fixed, textured backdrop instead of platform-dependent acrylic.
@@ -707,7 +716,13 @@ class ImageEditor:
             btn.pack(side="left", padx=2, pady=3)
             self.color_buttons[c] = btn
             ToolTip(btn, f"Color {c}")
-        more_btn = tk.Button(colors_frame, text="＋", command=self.choose_color, **button_style)
+        more_btn = tk.Button(
+            colors_frame, text="＋", bg="#1c212b", fg="#e8eaf0",
+            activebackground="#2a3140", activeforeground="#ffffff",
+            width=2, height=1, bd=2, relief="flat", padx=0, pady=0,
+            highlightthickness=1, highlightbackground="#4b5363",
+            cursor="hand2", command=self.choose_color
+        )
         more_btn.pack(side="left", padx=(4, 2))
         ToolTip(more_btn, "Choose custom color")
 
@@ -732,7 +747,7 @@ class ImageEditor:
         self.thickness_scale.bind("<Motion>", self._stroke_slider_hover)
         self.stroke_tip = ToolTip(self.thickness_scale, f"Stroke size: {self.thickness.get()} px")
         tk.Label(
-            stroke_slider_frame, text="Shift + Scroll controls slider",
+            stroke_slider_frame, text="Shift + Scroll",
             bg="#11141a", fg="#737d8b", font=("Segoe UI", 8), anchor="center"
         ).pack(side="top", fill="x")
         self.stroke_preview = tk.Canvas(
@@ -806,11 +821,18 @@ class ImageEditor:
             self.text_options_panel, from_=1, to=500, width=8,
             textvariable=self.text_size_var, command=self._apply_text_size_entry,
             bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            disabledbackground="#11141a", disabledforeground="#737d8b",
             relief="flat", bd=0, font=("Segoe UI", 10),
             highlightthickness=1, highlightbackground="#2a303c",
             highlightcolor="#4f7cff"
         )
-        text_size.pack(fill="x", pady=(0, 14))
+        text_size.pack(fill="x", pady=(0, 2))
+        tk.Label(
+            self.text_options_panel, text="Shift + Scroll",
+            bg="#11141a", fg="#737d8b", font=("Segoe UI", 8), anchor="center"
+        ).pack(fill="x", pady=(0, 14))
         text_size.bind("<Return>", self._apply_text_size_entry)
         text_size.bind("<FocusOut>", self._apply_text_size_entry)
 
@@ -909,7 +931,82 @@ class ImageEditor:
             self.crop_options_panel, text="Select an area to crop",
             bg="#11141a", fg="#9aa3b2", font=("Segoe UI", 9),
             anchor="w", wraplength=176, justify="left"
-        ).pack(fill="x", pady=(0, 14))
+        ).pack(fill="x", pady=(0, 10))
+        crop_dimensions = tk.Frame(self.crop_options_panel, bg="#11141a")
+        crop_dimensions.pack(fill="x", pady=(0, 14))
+        self.crop_width_spinbox = tk.Spinbox(
+            crop_dimensions, from_=1, to=self.base.width, width=6,
+            textvariable=self.crop_width_var, command=self._apply_crop_dimensions,
+            state=tk.DISABLED, justify="center",
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            disabledbackground="#11141a", disabledforeground="#737d8b",
+            relief="flat", bd=0, font=("Segoe UI", 9),
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff"
+        )
+        self.crop_height_spinbox = tk.Spinbox(
+            crop_dimensions, from_=1, to=self.base.height, width=6,
+            textvariable=self.crop_height_var, command=self._apply_crop_dimensions,
+            state=tk.DISABLED, justify="center",
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            disabledbackground="#11141a", disabledforeground="#737d8b",
+            relief="flat", bd=0, font=("Segoe UI", 9),
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff"
+        )
+        self.crop_x_spinbox = tk.Spinbox(
+            crop_dimensions, from_=0, to=self.base.width, width=6,
+            textvariable=self.crop_x_var, command=self._apply_crop_dimensions,
+            state=tk.DISABLED, justify="center",
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            disabledbackground="#11141a", disabledforeground="#737d8b",
+            relief="flat", bd=0, font=("Segoe UI", 9),
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff"
+        )
+        self.crop_y_spinbox = tk.Spinbox(
+            crop_dimensions, from_=0, to=self.base.height, width=6,
+            textvariable=self.crop_y_var, command=self._apply_crop_dimensions,
+            state=tk.DISABLED, justify="center",
+            bg="#1c212b", fg="#e8eaf0", insertbackground="#ffffff",
+            buttonbackground="#1c212b", activebackground="#2a3140",
+            buttondownrelief="flat", buttonuprelief="flat",
+            disabledbackground="#11141a", disabledforeground="#737d8b",
+            relief="flat", bd=0, font=("Segoe UI", 9),
+            highlightthickness=1, highlightbackground="#2a303c",
+            highlightcolor="#4f7cff"
+        )
+        for row, fields in enumerate((
+            (
+                ("Width (px)", self.crop_width_spinbox),
+                ("Height (px)", self.crop_height_spinbox),
+            ),
+            (
+                ("X (px)", self.crop_x_spinbox),
+                ("Y (px)", self.crop_y_spinbox),
+            ),
+        )):
+            label_row, spinbox_row = row * 2, row * 2 + 1
+            for column, (label, spinbox) in enumerate(fields):
+                crop_dimensions.grid_columnconfigure(
+                    column, weight=1, uniform="crop"
+                )
+                tk.Label(
+                    crop_dimensions, text=label, bg="#11141a",
+                    fg="#9aa3b2", font=("Segoe UI", 9), anchor="w"
+                ).grid(row=label_row, column=column, sticky="w", padx=(0, 6))
+                spinbox.grid(
+                    row=spinbox_row, column=column, sticky="ew", padx=(0, 6)
+                )
+                spinbox.bind("<KeyRelease>", self._apply_crop_dimensions)
+                spinbox.bind("<Return>", self._apply_crop_dimensions)
+                spinbox.bind("<FocusOut>", self._apply_crop_dimensions)
         self.crop_apply_btn = tk.Button(
             self.crop_options_panel, text="Apply", command=self.apply_crop,
             state=tk.DISABLED, bg="#4f7cff", fg="#ffffff",
@@ -959,6 +1056,7 @@ class ImageEditor:
         win.bind("<Shift-KeyPress-E>", self.erase_annotation_at_cursor)
         for key, label, shortcut in self.TOOLS:
             win.bind(f"<KeyPress-{shortcut.lower()}>", lambda e, k=key: self.select_tool(k))
+            win.bind(f"<KeyPress-{shortcut.upper()}>", lambda e, k=key: self.select_tool(k))
         # Number keys 1-9 set the stroke size directly (in pixels).
         for size in range(1, 10):
             win.bind(
@@ -1032,6 +1130,8 @@ class ImageEditor:
         if key == "crop" and self.tool.get() != "crop":
             self.crop_return_tool = self.tool.get()
         self.tool.set(key)
+        if key == "crop":
+            self._activate_crop()
         return "break"
 
     def _update_tool_buttons(self):
@@ -1224,6 +1324,8 @@ class ImageEditor:
         self.ox = anchor_x - image_x * self.scale
         self.oy = anchor_y - image_y * self.scale
         self.refresh()
+        if self.tool.get() == "crop" and self.crop_box is not None:
+            self._update_crop_from_canvas_box()
         if self.zoom_factor != self.zoom_target:
             self.zoom_animation_job = self.win.after(16, self._animate_zoom)
 
@@ -1270,11 +1372,20 @@ class ImageEditor:
 
         new_ox = min(max(self.ox + dx, min_ox), max_ox)
         new_oy = min(max(self.oy + dy, min_oy), max_oy)
+
+        if self.tool.get() == "crop" and self.crop_canvas_box is not None:
+            cx0, cy0, cx1, cy1 = self.crop_canvas_box
+            new_ox = min(max(new_ox, cx1 - image_w), cx0)
+            new_oy = min(max(new_oy, cy1 - image_h), cy0)
+
         actual_dx = new_ox - self.ox
         actual_dy = new_oy - self.oy
 
         self.ox = new_ox
         self.oy = new_oy
+        crop_stays_fixed = self.tool.get() == "crop" and self.crop_box is not None
+        if crop_stays_fixed:
+            self._update_crop_from_canvas_box()
         if actual_dx or actual_dy:
             if self.zoom_animation_job is not None:
                 anchor_x, anchor_y, _, _ = self.zoom_anchor
@@ -1313,8 +1424,14 @@ class ImageEditor:
             # panning the image and its annotations.
             for item_id in self.canvas.find_all():
                 tags = self.canvas.gettags(item_id)
-                if "canvas_background" not in tags and "resolution" not in tags:
+                if (
+                    "canvas_background" not in tags
+                    and "resolution" not in tags
+                    and not (crop_stays_fixed and "crop" in tags)
+                ):
                     self.canvas.move(item_id, actual_dx, actual_dy)
+            if crop_stays_fixed:
+                self._draw_crop_box()
         return "break"
 
     def _pan_end(self, event=None):
@@ -1329,9 +1446,10 @@ class ImageEditor:
     def _tool_changed(self):
         if self.text_edit is not None and self.tool.get() != "text":
             self._commit_live_text()
-        self.cancel_crop()
         self._update_tool_buttons()
         active_tool = self.tool.get()
+        if active_tool != "crop":
+            self.cancel_crop()
         if active_tool in ("text", "crop"):
             self.stroke_controls_section.pack_forget()
         else:
@@ -1343,6 +1461,8 @@ class ImageEditor:
             self._draw_stroke_overlay()
             self._draw_cursor_stroke_preview()
             self._update_resolution_display()
+        if active_tool == "crop":
+            self._activate_crop()
 
     def _update_tool_sidebars(self):
         self.text_options_panel.place_forget()
@@ -1447,7 +1567,7 @@ class ImageEditor:
         self.canvas.delete("resolution")
         if self.borderless_mode:
             return
-        width, height = self.crop_preview_size or self.base.size
+        width, height = self.base.size
         x = 6
         if self.tool.get() == "text":
             x = self.text_options_panel.winfo_reqwidth() + 8
@@ -1563,8 +1683,6 @@ class ImageEditor:
         self.drag_start = p
         self.points = [p]
         self.shift_line = False
-        if self.tool.get() == "crop":
-            self.cancel_crop()
 
     def on_drag(self, e):
         if self.text_edit is not None and self.text_edit.get("moving"):
@@ -1614,7 +1732,14 @@ class ImageEditor:
             x1, y1 = self._to_canvas(p)
             self.crop_preview_size = self._crop_size(self.drag_start, p)
             self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=2, tags="tmp")
-            self._update_resolution_display()
+            left, top, right, bottom = self._crop_bounds(self.drag_start, p)
+            width, height = right - left, bottom - top
+            self.crop_width_var.set(str(width))
+            self.crop_height_var.set(str(height))
+            self.crop_x_var.set(str(left))
+            self.crop_y_var.set(str(top))
+            self.crop_x_spinbox.configure(to=self.base.width - width)
+            self.crop_y_spinbox.configure(to=self.base.height - height)
 
     def on_release(self, e):
         if self.text_edit is not None and self.text_edit.get("moving"):
@@ -1630,7 +1755,8 @@ class ImageEditor:
         self.canvas.delete("tmp")
 
         if tool == "crop":
-            self._set_crop_box(p0, p1)
+            if abs(p1[0] - p0[0]) >= 4 and abs(p1[1] - p0[1]) >= 4:
+                self._set_crop_box(p0, p1)
             return
         if tool in ("pen", "highlighter", "eraser"):
             pts = [p0, p1] if self.shift_line and tool in ("pen", "highlighter") else self.points
@@ -1949,8 +2075,6 @@ class ImageEditor:
             if edit.get(key) is not None:
                 self.canvas.delete(edit[key])
                 edit[key] = None
-        if not edit.get("floating"):
-            return
         x, y = edit["canvas_x"], edit["canvas_y"]
         layer = self._make_text_layer(
             edit["value"], self.text_font_size, self.text_color,
@@ -1958,8 +2082,14 @@ class ImageEditor:
         )
         w, h = layer.width * self.scale, layer.height * self.scale
         edit["bounds"] = (x - 3, y - 3, x + w + 3, y + h + 3)
-        edit["border_id"] = self.canvas.create_rectangle(*edit["bounds"], outline="#4f7cff", width=1,
-                                                         tags=("text_selection",))
+        border_color = "#4f7cff" if edit.get("floating") else "#9aa3b2"
+        edit["border_id"] = self.canvas.create_rectangle(
+            *edit["bounds"], outline=border_color, width=1,
+            tags=("text_selection",)
+        )
+        if not edit.get("floating"):
+            self.canvas.tag_raise("text_selection")
+            return
         ix, iy = x + w + 5, y - 5
         edit["move_icon_id"] = self.canvas.create_text(ix, iy, text="✥", fill="white",
                                                        font=("Segoe UI", 12, "bold"), anchor="nw",
@@ -2159,6 +2289,8 @@ class ImageEditor:
         value = edit["value"]
         self.canvas.delete("live_text")
         self.canvas.delete("live_text_caret")
+        self.canvas.delete("text_selection")
+        self.canvas.delete("text_move_icon")
         self.text_edit = None
         if not value.strip():
             return
@@ -2390,6 +2522,11 @@ class ImageEditor:
         left, top, right, bottom = self._crop_bounds(p0, p1)
         return right - left, bottom - top
 
+    def _activate_crop(self):
+        if not hasattr(self, "canvas") or self.crop_box is not None:
+            return
+        self._set_crop_box((0, 0), self.base.size)
+
     def _set_crop_box(self, p0, p1):
         l, t, r, b = self._crop_bounds(p0, p1)
         if r - l < 4 or b - t < 4:
@@ -2397,25 +2534,118 @@ class ImageEditor:
             return
         self.crop_box = (l, t, r, b)
         self.crop_preview_size = (r - l, b - t)
+        cx0, cy0 = self._to_canvas((l, t))
+        cx1, cy1 = self._to_canvas((r, b))
+        self.crop_canvas_box = (cx0, cy0, cx1, cy1)
+        self.crop_width_spinbox.configure(to=self.base.width, state=tk.NORMAL)
+        self.crop_height_spinbox.configure(to=self.base.height, state=tk.NORMAL)
+        self.crop_x_spinbox.configure(state=tk.NORMAL)
+        self.crop_y_spinbox.configure(state=tk.NORMAL)
+        self._set_crop_dimension_fields()
         self.crop_apply_btn.configure(state=tk.NORMAL)
         self._draw_crop_box()
         self._update_resolution_display()
         self.status("Apply the crop or cancel to keep the full image")
 
+    def _apply_crop_dimensions(self, event=None):
+        if self.crop_box is None:
+            return
+        left, top, right, bottom = self.crop_box
+        width = self._normalize_crop_value(
+            self.crop_width_var.get(), 1, self.base.width, right - left
+        )
+        height = self._normalize_crop_value(
+            self.crop_height_var.get(), 1, self.base.height, bottom - top
+        )
+        left = self._normalize_crop_value(
+            self.crop_x_var.get(), 0, self.base.width - width, left
+        )
+        top = self._normalize_crop_value(
+            self.crop_y_var.get(), 0, self.base.height - height, top
+        )
+        self.crop_box = (left, top, left + width, top + height)
+        self.crop_preview_size = (width, height)
+        cx0, cy0 = self._to_canvas((left, top))
+        cx1, cy1 = self._to_canvas((left + width, top + height))
+        self.crop_canvas_box = (cx0, cy0, cx1, cy1)
+        self.crop_width_spinbox.configure(to=self.base.width)
+        self.crop_height_spinbox.configure(to=self.base.height)
+        self.crop_x_spinbox.configure(to=self.base.width - width)
+        self.crop_y_spinbox.configure(to=self.base.height - height)
+        if self.crop_width_var.get() != str(width):
+            self.crop_width_var.set(str(width))
+        if self.crop_height_var.get() != str(height):
+            self.crop_height_var.set(str(height))
+        if self.crop_x_var.get() != str(left):
+            self.crop_x_var.set(str(left))
+        if self.crop_y_var.get() != str(top):
+            self.crop_y_var.set(str(top))
+        self._draw_crop_box()
+        self._update_resolution_display()
+        return "break" if event and event.keysym == "Return" else None
+
+    @staticmethod
+    def _normalize_crop_value(value, minimum, maximum, fallback):
+        try:
+            numeric_value = float(value)
+        except ValueError:
+            return fallback
+        if not math.isfinite(numeric_value):
+            return fallback
+        return max(minimum, min(maximum, int(round(numeric_value))))
+
+    def _update_crop_from_canvas_box(self):
+        if self.crop_canvas_box is None:
+            return
+        cx0, cy0, cx1, cy1 = self.crop_canvas_box
+        p0 = self._to_img(cx0, cy0)
+        p1 = self._to_img(cx1, cy1)
+        l, t, r, b = self._crop_bounds(p0, p1)
+        if r - l < 1 or b - t < 1:
+            return
+        self.crop_box = (l, t, r, b)
+        self.crop_preview_size = (r - l, b - t)
+        self._set_crop_dimension_fields()
+
+    def _set_crop_dimension_fields(self):
+        if self.crop_box is None:
+            width, height = self.base.size
+            left = top = 0
+        else:
+            left, top, right, bottom = self.crop_box
+            width, height = right - left, bottom - top
+        self.crop_x_spinbox.configure(to=self.base.width - width)
+        self.crop_y_spinbox.configure(to=self.base.height - height)
+        self.crop_width_var.set(str(width))
+        self.crop_height_var.set(str(height))
+        self.crop_x_var.set(str(left))
+        self.crop_y_var.set(str(top))
+
     def _draw_crop_box(self):
         self.canvas.delete("crop")
         if not self.crop_box:
             return
-        l, t, r, b = self.crop_box
-        x0, y0 = self._to_canvas((l, t))
-        x1, y1 = self._to_canvas((r, b))
+        if self.crop_canvas_box is not None:
+            x0, y0, x1, y1 = self.crop_canvas_box
+        else:
+            l, t, r, b = self.crop_box
+            x0, y0 = self._to_canvas((l, t))
+            x1, y1 = self._to_canvas((r, b))
         self.canvas.create_rectangle(x0, y0, x1, y1, outline="black", width=3, tags="crop")
         self.canvas.create_rectangle(x0, y0, x1, y1, outline="white", dash=(5, 4), width=1, tags="crop")
 
     def cancel_crop(self, event=None):
         self.crop_box = None
+        self.crop_canvas_box = None
         self.crop_preview_size = None
         self.canvas.delete("crop")
+        self.crop_width_spinbox.configure(to=self.base.width)
+        self.crop_height_spinbox.configure(to=self.base.height)
+        self._set_crop_dimension_fields()
+        self.crop_width_spinbox.configure(state=tk.DISABLED)
+        self.crop_height_spinbox.configure(state=tk.DISABLED)
+        self.crop_x_spinbox.configure(state=tk.DISABLED)
+        self.crop_y_spinbox.configure(state=tk.DISABLED)
         self.crop_apply_btn.configure(state=tk.DISABLED)
         self._update_resolution_display()
 
@@ -2639,8 +2869,6 @@ class Selector:
         self.start = None
         self.mode = None
         self.origin = (0, 0)
-        self.capture = None
-        self.capture_photo = None
 
     @property
     def active(self):
@@ -2651,10 +2879,6 @@ class Selector:
             return
         with mss.mss() as sct:
             m = sct.monitors[0]  # all monitors combined
-            self.capture = None
-            if mode == "shot":
-                shot = sct.grab(m)
-                self.capture = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         self.origin = (m["left"], m["top"])
         self.start = start
         self.mode = mode
@@ -2663,21 +2887,13 @@ class Selector:
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         try:
-            self.win.attributes("-alpha", 1.0 if mode == "shot" else 0.25)
+            self.win.attributes("-alpha", 0.25)
         except tk.TclError:
             pass
         self.win.configure(bg="black")
         self.win.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
         self.canvas = tk.Canvas(self.win, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
-        if mode == "shot":
-            dimmed_capture = Image.blend(
-                self.capture, Image.new("RGB", self.capture.size, "black"), 0.25
-            )
-            self.capture_photo = ImageTk.PhotoImage(dimmed_capture, master=self.win)
-            self.canvas.create_image(
-                0, 0, image=self.capture_photo, anchor="nw", tags=("captured_screen",)
-            )
         self.win.update_idletasks()
         self._make_click_through(passthrough=mode != "shot")
 
@@ -2685,6 +2901,7 @@ class Selector:
         sx, sy = self._to_canvas(*start)
         self.rect = self.canvas.create_rectangle(sx, sy, sx, sy, outline=color, width=2)
         self._tick()
+        self.win.update_idletasks()
 
     def _make_click_through(self, passthrough=True):
         """Configure the overlay to optionally pass mouse input to the app below."""
@@ -2726,13 +2943,8 @@ class Selector:
         if mode == "ocr":
             action = ocr_region
         else:
-            captured_image = self.capture.crop((
-                left - self.origin[0], top - self.origin[1],
-                left - self.origin[0] + width, top - self.origin[1] + height
-            ))
-
             def action(l, t, w, h):
-                save_screenshot(l, t, w, h, preview=True, captured_image=captured_image)
+                save_screenshot(l, t, w, h, preview=True)
         self.close()
         if width > 5 and height > 5:
             if mode == "shot":
@@ -2744,8 +2956,6 @@ class Selector:
         if self.win:
             self.win.destroy()
         self.win = self.canvas = self.rect = self.start = self.mode = None
-        self.capture = None
-        self.capture_photo = None
 
 
 # ------------------------------- tray icon ----------------------------------
