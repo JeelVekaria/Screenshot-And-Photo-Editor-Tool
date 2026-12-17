@@ -49,6 +49,7 @@ DEFAULT_SHORTCUTS = {
     "tool_text": "T",
     "tool_eraser": "E",
     "tool_crop": "X",
+    "fit_image": "Q",
     "capture_screenshot": "F1",
     "capture_ocr": "F2",
     "repeat_screenshot": "F3",
@@ -100,20 +101,20 @@ def validate_shortcuts(shortcuts):
         if not isinstance(value, str):
             raise ValueError(f"Shortcut for {action} must be a key name.")
         key = value.strip().upper()
-        is_tool = action.startswith("tool_")
+        is_editor_shortcut = action.startswith("tool_") or action == "fit_image"
         is_letter = len(key) == 1 and "A" <= key <= "Z"
         is_function_key = (
             key.startswith("F")
             and key[1:].isdigit()
             and 1 <= int(key[1:]) <= 12
         )
-        if not is_letter and not (not is_tool and is_function_key):
+        if not is_letter and not (not is_editor_shortcut and is_function_key):
             raise ValueError(
-                f"Use a letter for editor tools and a letter or F1-F12 for capture keys. Invalid key: {value}"
+                f"Use a letter for editor shortcuts and a letter or F1-F12 for capture keys. Invalid key: {value}"
             )
-        if is_tool and key in {"B", "C"}:
+        if is_editor_shortcut and key in {"B", "C"}:
             raise ValueError(f"{key} is reserved for an existing editor shortcut.")
-        if not is_tool and key in {"B", "C", "E"}:
+        if not is_editor_shortcut and key in {"B", "C", "E"}:
             raise ValueError(f"{key} is reserved for an existing editor shortcut.")
         normalized[action] = key
 
@@ -178,6 +179,17 @@ def load_shortcuts():
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Could not read shortcut settings from {settings_path}: {exc}") from exc
+    legacy_actions = set(DEFAULT_SHORTCUTS) - {"fit_image"}
+    if isinstance(settings, dict) and set(settings) == legacy_actions:
+        fit_shortcut = DEFAULT_SHORTCUTS["fit_image"]
+        if all(isinstance(value, str) for value in settings.values()):
+            used_shortcuts = {value.strip().upper() for value in settings.values()}
+            if fit_shortcut in used_shortcuts:
+                fit_shortcut = next(
+                    key for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    if key not in used_shortcuts and key not in {"B", "C"}
+                )
+        settings["fit_image"] = fit_shortcut
     try:
         return validate_shortcuts(settings)
     except ValueError as exc:

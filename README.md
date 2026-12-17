@@ -2,6 +2,26 @@
 
 A Windows system-tray app for taking screenshots, reading text from the screen, and annotating images.
 
+## Video demos
+
+### Screen capture and annotation
+
+Select an area of the screen, capture it, and open the editor to annotate the image.
+
+[Watch the demo](./docs/screenshot_demo.mp4)
+
+### Capture text with OCR
+
+Select text on screen and copy the text recognized by Windows OCR.
+
+[Watch the demo](./docs/screenshot_to_text.mp4)
+
+### Repeat a capture with F3
+
+Take the previous screenshot again at the same screen location and size.
+
+[Watch the demo](./docs/screenshot_same_position_f3.mp4)
+
 ## Quick start
 
 1. Install Python on Windows.
@@ -62,19 +82,61 @@ Select a tool from the toolbar or press its shortcut (upper- and lowercase work)
 - **Eraser (E):** Erase annotations back to the original screenshot. Hold **Shift+E** to remove entire annotations touched by the cursor; the Eraser button turns red while held.
 - **Crop (X):** Start with the full image selected, then drag to select a crop area. Set its Width, Height, X, and Y in the Crop panel. Middle-mouse drag moves the image beneath the fixed crop border; zooming out stops before the image can leave the crop area. Click **Apply** to crop or **Cancel** to keep the full image.
 
+Press **Q** to center the image and fit it inside the editor window. This shortcut can be remapped from **Remap Shortcut Keys** and does not add a toolbar button.
+
 Choose stroke colors from the toolbar swatches or the **+** button. The stroke-color controls are hidden while Eraser is selected; the size slider remains available for eraser width. Adjust stroke size with the slider or (when enabled) number keys **1–9**. Use **Shift + Scroll** to change text size while editing text, or stroke size otherwise.
 
 The three-dot menu includes Save, Undo, Redo, Rotate, Open Folder, Open in Paint, and **Remap Shortcut Keys**. This dialog lets you remap shortcuts, enable or disable number-key stroke sizing, set the notification preview duration (1–60 seconds), and choose which tool icons appear on the toolbar and their order. A hidden tool's shortcut is disabled. Settings are saved locally for future launches. Global capture shortcuts are intercepted system-wide. Use **Ctrl+Z** to undo and **Ctrl+Y** to redo.
 
-The remapping dialog covers editor tools and the global screenshot, OCR, and repeat actions. Tool shortcuts accept letters; global shortcuts accept letters or F1–F12. Keys must be unique. **Reset defaults** restores the default shortcuts and preferences.
+The remapping dialog covers editor tools, the Fit image action, and the global screenshot, OCR, and repeat actions. Editor shortcuts accept letters; global shortcuts accept letters or F1–F12. Keys must be unique. **Reset defaults** restores the default shortcuts and preferences.
 
 ## Screenshots
 
+### Editor
 
+The main editor window after opening a screenshot:
 
-## Video
+![ScreenOCR editor window](./docs/window.png)
 
+Example of a screenshot annotated with drawing tools:
 
+![Annotated screenshot in the editor](./docs/window_edited.png)
+
+### Toolbar and menus
+
+The toolbar icons correspond to the drawing, shape, text, eraser, and crop tools:
+
+![ScreenOCR toolbar tools](./docs/toolbar.png)
+
+The three-dot menu contains file, editing, and shortcut settings:
+
+![Editor menu options](./docs/menu_options.png)
+
+### Shortcut settings
+
+The shortcut remapping dialog also includes number-key sizing, notification duration, and toolbar visibility and ordering. This screenshot predates the Fit image shortcut entry, which is available in the current dialog.
+
+![Shortcut remapping and preferences dialog](./docs/remap_keys.png)
+
+### Editing examples
+
+Crop selection before applying:
+
+![Image with crop selection](./docs/cropping_before.png)
+
+Result after applying the crop:
+
+![Image after cropping](./docs/cropping_after.png)
+
+Example of adding text to an image:
+
+![Text tool editing an image](./docs/adding_text.png)
+
+### Pinned screenshots
+
+Multiple borderless, always-on-top editor windows can be kept visible while working in another application:
+
+![Multiple pinned screenshots above another application](./docs/pinned_screenshots.png)
 
 ## Tray controls
 

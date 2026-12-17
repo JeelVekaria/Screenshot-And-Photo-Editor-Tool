@@ -38,6 +38,7 @@ class ShortcutRemapDialog:
         ("tool_text", "Text tool"),
         ("tool_eraser", "Eraser tool"),
         ("tool_crop", "Crop tool"),
+        ("fit_image", "Fit image to window (no toolbar button)"),
         ("capture_screenshot", "Screenshot capture (global)"),
         ("capture_ocr", "Text OCR capture (global)"),
         ("repeat_screenshot", "Repeat screenshot (global)"),
@@ -61,7 +62,7 @@ class ShortcutRemapDialog:
         ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
         tk.Label(
             body,
-            text="Tool keys use letters; capture keys use letters or F1-F12. "
+            text="Editor shortcuts use letters; capture shortcuts use letters or F1-F12. "
                  "Keys must be unique. Hidden tools' shortcut fields are disabled; "
                  "global capture keys work system-wide.",
             bg="#0f1218", fg="#9aa3b2", font=("Segoe UI", 8),
@@ -469,6 +470,7 @@ class ImageEditor:
             )
         self.tool = tk.StringVar(master=self.win, value=initial_tool)
         self.tool_shortcut_bindings = []
+        self.fit_shortcut_bindings = []
         self.number_key_bindings = {}
         self.eraser_mode_bindings = []
         self.tool_shortcut_tips = {}
@@ -916,6 +918,7 @@ class ImageEditor:
         win.bind("<Escape>", self.close_and_copy)
         self._apply_toolbar_preferences()
         self._bind_tool_shortcuts()
+        self._bind_fit_shortcut()
         self._bind_number_shortcuts()
         self._bind_eraser_mode_shortcuts()
         win.bind("<Left>", lambda e: self.rotate(False))
@@ -978,6 +981,16 @@ class ImageEditor:
                 )
                 self.tool_shortcut_bindings.append(sequence)
 
+    def _bind_fit_shortcut(self):
+        for sequence in self.fit_shortcut_bindings:
+            self.win.unbind(sequence)
+        self.fit_shortcut_bindings.clear()
+        shortcut = SHORTCUTS["fit_image"]
+        for keysym in dict.fromkeys((shortcut.lower(), shortcut.upper())):
+            sequence = f"<KeyPress-{keysym}>"
+            self.win.bind(sequence, self.fit_image_to_window)
+            self.fit_shortcut_bindings.append(sequence)
+
     def _bind_number_shortcuts(self):
         for sequence, binding_id in self.number_key_bindings.items():
             self.win.unbind(sequence, binding_id)
@@ -1038,6 +1051,7 @@ class ImageEditor:
     def _refresh_shortcuts(self):
         self._apply_toolbar_preferences()
         self._bind_tool_shortcuts()
+        self._bind_fit_shortcut()
         self._bind_number_shortcuts()
         self._bind_eraser_mode_shortcuts()
         for key, label, _default_shortcut in self.TOOLS:
@@ -1228,6 +1242,36 @@ class ImageEditor:
         if self.zoom_animation_job is None:
             self.zoom_last_frame = time.monotonic()
             self.zoom_animation_job = self.win.after(16, self._animate_zoom)
+        return "break"
+
+    def fit_image_to_window(self, event=None):
+        if self.text_edit is not None:
+            return None
+        if self.zoom_animation_job is not None:
+            self.win.after_cancel(self.zoom_animation_job)
+            self.zoom_animation_job = None
+
+        self.zoom_factor = 1.0
+        self.zoom_target = 1.0
+        cw = max(self.canvas.winfo_width(), 50)
+        ch = max(self.canvas.winfo_height(), 50)
+        W, H = self.base.size
+        fit_scale = min(1.0, (cw - 20) / W, (ch - 20) / H)
+        self.scale = max(0.05, fit_scale)
+        image_w = max(1, int(W * self.scale))
+        image_h = max(1, int(H * self.scale))
+        self.ox = (cw - image_w) // 2
+        self.oy = (ch - image_h) // 2
+
+        if self.tool.get() == "crop" and self.crop_box is not None:
+            left, top, right, bottom = self.crop_box
+            self.crop_canvas_box = (
+                left * self.scale + self.ox,
+                top * self.scale + self.oy,
+                right * self.scale + self.ox,
+                bottom * self.scale + self.oy,
+            )
+        self.refresh()
         return "break"
 
     def _animate_zoom(self):
@@ -1816,6 +1860,7 @@ class ImageEditor:
             ("View and navigation", [
                 ("Ctrl + mouse wheel", "Zoom in or out of the screenshot."),
                 ("Middle mouse drag", "Pan the screenshot around the editor. Up to 90% may move beyond the visible canvas, while at least 10% remains visible in each direction."),
+                (f"Fit image ({SHORTCUTS['fit_image']})", "Center the screenshot and fit the full image into the editor window. This shortcut can be remapped and has no toolbar button."),
                 ("Borderless / pin button (B)", "Press B to toggle the borderless, always-on-top view. Use the top-left grip to move the window; hold Shift while dragging it to resize."),
             ]),
             ("Editing and files", [
@@ -1829,7 +1874,7 @@ class ImageEditor:
                 ("Left / Right arrow", "Rotate the screenshot left / right."),
                 ("Apply Crop", "Commit the selected crop area."),
                 ("Three-dot menu (⋮)", "Contains Save, Undo, Redo, Rotate, Open Folder, Copy to Clipboard, Open in Paint, Remap Shortcut Keys, Delete image, and this Help guide."),
-                ("Remap Shortcut Keys", "Assign unique shortcuts, enable or disable number-key sizing, set the notification duration, and show, hide, or reorder toolbar tools. Hidden tools have inactive shortcuts. Settings are saved for future launches."),
+                ("Remap Shortcut Keys", "Assign unique shortcuts, including Fit image (which has no toolbar button), enable or disable number-key sizing, set the notification duration, and show, hide, or reorder toolbar tools. Hidden tools have inactive shortcuts. Settings are saved for future launches."),
             ]),
             ("Global capture shortcuts", [
                 (f"{SHORTCUTS['capture_screenshot']} (hold)", "Select an area, then release to capture and save it."),
